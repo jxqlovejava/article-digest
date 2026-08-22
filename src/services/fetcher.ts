@@ -1784,6 +1784,21 @@ function flattenWechatPre(
   return `<pre${classAttr}${dataAttr}><code>${body}</code></pre>`;
 }
 
+/** Decode HTML entities (&amp; &quot; &#39; &lt; &gt;) in a raw attribute value. */
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+/** Escape a URL for embedding in an HTML attribute value. */
+function escapeHtmlAttr(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   const response = await axios.get(url, {
     headers: {
@@ -1973,6 +1988,58 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     if (existing >= 0) return `[IMG:${existing}]`;
     photos.push({ url: src, width: 0, height: 0 });
     return `[IMG:${photos.length - 1}]`;
+  });
+
+  // Convert WeChat video iframes (video_iframe) into clickable poster boxes.
+  // The iframe has no src (only data-src) and is initialized by the article
+  // page's own JS; outside mp.weixin.qq.com it renders a blank box. The
+  // readtemplate player page won't init standalone (verified) and the mp4 can't
+  // be resolved via public API (anti-bot). So render the video cover image —
+  // pushed into photos[] so it goes through the normal download→COS pipeline —
+  // wrapped in a link that opens the WeChat video player page. Never blank.
+  text = text.replace(/<iframe\b[^>]*\bvideo_iframe\b[^>]*\/?>(?:<\/iframe>)?/gi, (m) => {
+    const coverAttr = m.match(/\bdata-cover="([^"]*)"/);
+    const srcAttr = m.match(/\bdata-src="([^"]*)"/);
+    const mpvidAttr = m.match(/\bdata-mpvid="([^"]*)"/);
+    let cover = '';
+    if (coverAttr) {
+      try {
+        cover = decodeHtmlEntities(decodeURIComponent(coverAttr[1]));
+      } catch {
+        cover = decodeHtmlEntities(coverAttr[1]);
+      }
+      cover = cover.replace(/^\/\//, 'https://').replace(/^http:\/\//, 'https://');
+    }
+    let videoUrl = '';
+    if (srcAttr) {
+      videoUrl = decodeHtmlEntities(srcAttr[1]);
+    } else if (mpvidAttr) {
+      videoUrl = `https://mp.weixin.qq.com/mp/readtemplate?t=pages/video_player_tmpl&action=mpvideo&auto=0&vid=${decodeHtmlEntities(mpvidAttr[1])}`;
+    }
+    if (!cover && !videoUrl) return '';
+    const coverIdx = cover ? photos.push({ url: cover, width: 0, height: 0 }) - 1 : -1;
+    const imgMark = coverIdx >= 0 ? `[IMG:${coverIdx}]` : '';
+    return `<section class="wechat-video-box"><a class="wechat-video-link" href="${escapeHtmlAttr(videoUrl)}" target="_blank" rel="noopener">${imgMark}<span class="wechat-video-play">▶</span><span class="wechat-video-tip">点击观看视频</span></a></section>`;
+  });
+
+  // Convert WeChat 视频号 (video channels) embeds <mp-common-videosnap> into a
+  // compact info card. These custom elements only render with WeChat's JS; outside
+  // mp.weixin.qq.com they show as a blank gap. No playable URL is reliably available
+  // (data-url 400s without a WeChat session), so show channel avatar + name + caption.
+  text = text.replace(/<mp-common-videosnap\b[^>]*>(?:<\/mp-common-videosnap>)?/gi, (m) => {
+    const getAttr = (k: string) => {
+      const g = m.match(new RegExp(`\\bdata-${k}="([^"]*)"`));
+      return g ? decodeHtmlEntities(g[1]) : '';
+    };
+    const avatar = getAttr('headimgurl').replace(/^\/\//, 'https://').replace(/^http:\/\//, 'https://');
+    const nick = getAttr('nickname');
+    const desc = getAttr('desc');
+    const intro = getAttr('intro');
+    const type = getAttr('type');
+    if (!avatar && !nick && !desc) return ''; // nothing useful — drop the empty embed
+    const typeLabel = type === 'live' ? '视频号直播' : '视频号视频';
+    const descText = type === 'live' && intro ? `${desc} · ${intro}` : desc;
+    return `<section class="wechat-videosnap-card"><img class="wechat-videosnap-avatar" src="${escapeHtmlAttr(avatar)}" alt="" loading="lazy" /><div class="wechat-videosnap-main"><div class="wechat-videosnap-nick">${escapeHtmlAttr(nick)}</div><div class="wechat-videosnap-desc">${escapeHtmlAttr(descText)}</div></div><span class="wechat-videosnap-type">${typeLabel}</span></section>`;
   });
 
   const id = extractWechatId(url);

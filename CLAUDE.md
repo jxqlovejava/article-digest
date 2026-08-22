@@ -54,6 +54,17 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **接入点**: `fetchTweet()` FxTwitter 成功路径返回前调 `maybeMergeAuthorComments()`(fetcher.ts)
 - **坑**: LLM 会把过滤条目标记返回成 `"[1]"` 字符串而非数字 `1`——`toIndex` 剥 `[]` 再解析,否则过滤会清空全部
 
+### 微信文章媒体嵌入（video_iframe / mp-common-videosnap）
+
+- **问题**: 微信文章里的 `video_iframe`（文章视频）和 `<mp-common-videosnap>`（视频号）元素靠公众号页面 JS 初始化——`video_iframe` 只有 `data-src` 无 `src`，`mp-common-videosnap` 是自定义元素。脱离 mp.weixin.qq.com 渲染全空白
+- **根因确认**: readtemplate 播放页独立加载不初始化（无会话上下文）；`wxv_` vid 解析 MP4 接口全被验证页拦截；`data-url`（视频号）裸请求 400
+- **修复（fetcher.ts fetchWechatArticle）**:
+  - `video_iframe` → 封面跳转盒 `.wechat-video-box`：封面进 `photos[]` 走下载→COS（**必须服务端下载，浏览器跨域被 mmbiz 缩到 140×140**），播放按钮点击跳转微信视频页
+  - `<mp-common-videosnap>` → 信息卡 `.wechat-videosnap-card`：头像(wx.qlogo.cn 热链可正常跨域)+名称+说明+类型徽标
+- **存量迁移**: `npx ts-node scripts/migrate-wechat-videos.ts`（容器内 `node -r ts-node/register/transpile-only`，npx ts-node 会 MODULE_NOT_FOUND）。迁移=替换嵌入+封面升级 COS+注入 CSS（文章页 CSS 内嵌在 HTML，只改标记不够）
+- **CSS 改两处记忆点**: `.wechat-video-box`/`.wechat-videosnap-card` 只在 `renderTweetHtml()` 的 style 块（索引页无文章正文样式）
+- **已知残留**: 少数微信文章普通图片仍热链 mmbiz（保存时下载失败的 fallback），非空视频问题，不处理
+
 ### 更新流程
 
 ```bash

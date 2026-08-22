@@ -405,6 +405,19 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
     .header-img { display: block; width: 100%; height: auto; margin: 0 0 20px; border-radius: 8px; box-shadow: 0 4px 12px var(--shadow-sm); }
     .tweet-inline-img { display: block; width: 100%; height: auto; border-radius: 8px; margin: 20px 0; box-shadow: 0 4px 12px var(--shadow-sm); }
     .tweet-inline-video { display: block; width: 100%; max-height: 480px; border-radius: 8px; margin: 20px 0; background: #000; box-shadow: 0 4px 12px var(--shadow-sm); }
+    /* 微信视频盒:封面图 + 居中播放按钮,点击跳转微信视频页(微信 video_iframe 脱离公众号页面会空白) */
+    .wechat-video-box { position: relative; margin: 20px 0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 12px var(--shadow-sm); background: #000; min-height: 160px; }
+    .wechat-video-link { position: relative; display: block; text-decoration: none; }
+    .wechat-video-box .tweet-inline-img { display: block; width: 100%; height: auto; margin: 0; border-radius: 0; box-shadow: none; }
+    .wechat-video-play { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 64px; height: 64px; border-radius: 50%; background: rgba(0,0,0,0.55); border: 2px solid rgba(255,255,255,0.85); color: #fff; font-size: 26px; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(0,0,0,0.4); -webkit-tap-highlight-color: transparent; }
+    .wechat-video-tip { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); padding: 3px 10px; border-radius: 12px; background: rgba(0,0,0,0.55); color: #fff; font-size: 12px; line-height: 1.6; white-space: nowrap; }
+    /* 微信视频号卡:头像 + 名称 + 说明(脱离公众号页面 <mp-common-videosnap> 无法渲染,替代为信息卡) */
+    .wechat-videosnap-card { display: flex; align-items: flex-start; gap: 10px; margin: 20px 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+    .wechat-videosnap-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }
+    .wechat-videosnap-main { flex: 1; min-width: 0; }
+    .wechat-videosnap-nick { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 2px; }
+    .wechat-videosnap-desc { font-size: 13px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }
+    .wechat-videosnap-type { flex-shrink: 0; align-self: flex-start; padding: 2px 8px; border-radius: 10px; font-size: 11px; color: var(--accent); background: var(--accent-bg); white-space: nowrap; }
     [data-theme="dark"] .tweet-inline-img,
     [data-theme="dark"] .header-img { opacity: 0.96; }
     .article-footer { margin-top: 32px; padding: 0 20px; border-top: none; display: flex; justify-content: space-between; align-items: center; }
