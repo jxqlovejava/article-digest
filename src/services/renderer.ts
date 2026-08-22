@@ -238,7 +238,18 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
     referencedVideoIndices.add(i);
     const src = localVideoPaths[i] || allVideoUrls[i] || '';
     if (src) {
-      return `<video src="${src}" controls preload="metadata" class="tweet-inline-video"></video>`;
+      const poster = tweet.media?.videos?.[i]?.thumbnail_url || '';
+      const posterAttr = poster ? ` poster="${escapeHtml(poster)}"` : '';
+      // 微信视频下载失败(localVideoPaths 仍是远程 mpvideo URL, 签名过期即死链)→ 回退封面跳转盒
+      if (localVideoPaths[i] === allVideoUrls[i] && /mpvideo\.qpic\.cn/i.test(src)) {
+        const vid = (src.match(/vid=([a-zA-Z0-9_]+)/) || [])[1];
+        const link = vid
+          ? `https://mp.weixin.qq.com/mp/readtemplate?t=pages/video_player_tmpl&action=mpvideo&auto=0&vid=${escapeHtml(vid)}`
+          : '';
+        const coverImg = poster ? `<img src="${escapeHtml(poster)}" alt="配图" loading="lazy" class="tweet-inline-img" />` : '';
+        return `<section class="wechat-video-box"><a class="wechat-video-link" href="${escapeHtml(link)}" target="_blank" rel="noopener">${coverImg}<span class="wechat-video-play">▶</span><span class="wechat-video-tip">点击观看视频</span></a></section>`;
+      }
+      return `<video src="${src}"${posterAttr} controls preload="metadata" class="tweet-inline-video"></video>`;
     }
     return '';
   });

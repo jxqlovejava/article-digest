@@ -57,12 +57,16 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 ### 微信文章媒体嵌入（video_iframe / mp-common-videosnap）
 
 - **问题**: 微信文章里的 `video_iframe`（文章视频）和 `<mp-common-videosnap>`（视频号）元素靠公众号页面 JS 初始化——`video_iframe` 只有 `data-src` 无 `src`，`mp-common-videosnap` 是自定义元素。脱离 mp.weixin.qq.com 渲染全空白
-- **根因确认**: readtemplate 播放页独立加载不初始化（无会话上下文）；`wxv_` vid 解析 MP4 接口全被验证页拦截；`data-url`（视频号）裸请求 400
+- **根因确认**: readtemplate 播放页独立加载不初始化（无会话上下文）；`mp/videoplayer` 接口要会话 cookie（`no session`）；视频号 `data-url` 裸请求 400
+- **关键发现**: **微信文章的 MP4 真实地址就嵌在文章 HTML 的 `video_page_infos` 里**（每个 `video_id` 对应 `mp_video_trans_info` 多清晰度数组，带 `dis_k/dis_t/auth_key` 签名）。服务端解析文章 HTML 即可拿到，**不需要浏览器**！签名有效期短，抓取后必须立即下载
 - **修复（fetcher.ts fetchWechatArticle）**:
-  - `video_iframe` → 封面跳转盒 `.wechat-video-box`：封面进 `photos[]` 走下载→COS（**必须服务端下载，浏览器跨域被 mmbiz 缩到 140×140**），播放按钮点击跳转微信视频页
+  - `parseWechatVideoInfos()` 解析 `video_page_infos` → vid→最佳清晰度 MP4
+  - `video_iframe` 有 MP4 → `[VIDEO:N]` 标记，走 saveTweet 下载→COS，renderer 输出内嵌 `<video controls poster=封面>`（**与推特视频完全一致**）
+  - `video_iframe` 无 MP4（解析失败/视频删除）→ 回退封面跳转盒 `.wechat-video-box`（封面进 `photos[]` 走 COS；**必须服务端下载封面，浏览器跨域被 mmbiz 缩到 140×140**）
   - `<mp-common-videosnap>` → 信息卡 `.wechat-videosnap-card`：头像(wx.qlogo.cn 热链可正常跨域)+名称+说明+类型徽标
-- **存量迁移**: `npx ts-node scripts/migrate-wechat-videos.ts`（容器内 `node -r ts-node/register/transpile-only`，npx ts-node 会 MODULE_NOT_FOUND）。迁移=替换嵌入+封面升级 COS+注入 CSS（文章页 CSS 内嵌在 HTML，只改标记不够）
-- **CSS 改两处记忆点**: `.wechat-video-box`/`.wechat-videosnap-card` 只在 `renderTweetHtml()` 的 style 块（索引页无文章正文样式）
+  - renderer `[VIDEO:N]` 下载失败（localVideoPaths 仍为 mpvideo 远程 URL 会过期）→ 自动回退封面跳转盒
+- **存量迁移**: `scripts/migrate-wechat-videos.ts`（容器内 `node -r ts-node/register/transpile-only`，npx ts-node 会 MODULE_NOT_FOUND）。迁移=嵌入替换+封面升级 COS+注入 CSS（文章页 CSS 内嵌在 HTML，只改标记不够）+**存量封面盒重抓文章解析 MP4 下载→COS 升级为内嵌视频**。`fetchPage` 需剥离跟踪参数+多 UA 重试+识别验证页(真实页 >100KB)
+- **CSS 记忆点**: `.wechat-video-box`/`.wechat-videosnap-card` 只在 `renderTweetHtml()` 的 style 块（索引页无文章正文样式）
 - **已知残留**: 少数微信文章普通图片仍热链 mmbiz（保存时下载失败的 fallback），非空视频问题，不处理
 
 ### 更新流程

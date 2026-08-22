@@ -102,6 +102,117 @@ async function cosUploadCover(url: string, baseName: string, idx: number): Promi
   }
 }
 
+/** 抓取微信文章页全文(走代理)。剥离跟踪参数、多 UA 重试、识别验证页,失败返回 null。 */
+async function fetchPage(url: string): Promise<string | null> {
+  // 去掉 ?scene=&click_id=&from= 等跟踪参数(会触发反爬验证页);保留 /s/xxx 路径
+  let cleanUrl = url;
+  try {
+    const u = new URL(url);
+    u.search = '';
+    cleanUrl = u.toString();
+  } catch { /* keep original */ }
+  const uas = [
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+  ];
+  const agents: any[] = [];
+  if (USE_PROXY) { try { agents.push(new HttpsProxyAgent(PROXY_URL)); } catch { /* ignore */ } }
+  agents.push(undefined);
+  for (const agent of agents) {
+    for (const ua of uas) {
+      try {
+        const res = await axios.get(cleanUrl, {
+          httpsAgent: agent, timeout: 30000, maxRedirects: 5,
+          headers: { 'User-Agent': ua, Referer: 'https://mp.weixin.qq.com/' },
+        });
+        const text = typeof res.data === 'string' ? res.data : '';
+        // 真实文章页很大(1MB+);验证页/错误页很小
+        if (text.length > 100000) return text;
+      } catch { /* try next */ }
+    }
+  }
+  console.warn(`[page] fetch failed (captcha or error): ${url}`);
+  return null;
+}
+
+/** 解析微信文章 HTML 里的 video_page_infos —— 每个 vid 的真实 MP4(最佳清晰度)。 */
+function parseWechatVideoInfos(html: string): Array<{ vid: string; url: string; width: number; height: number }> {
+  const out: Array<{ vid: string; url: string; width: number; height: number }> = [];
+  const start = html.indexOf('video_page_infos:');
+  if (start < 0) return out;
+  const arrStart = html.indexOf('[', start);
+  if (arrStart < 0) return out;
+  const entries: string[] = [];
+  let seg = '', depth = 0, inStr = false, strCh = '';
+  for (let i = arrStart; i < html.length; i++) {
+    const c = html[i];
+    if (inStr) { seg += c; if (c === strCh && html[i - 1] !== '\\') inStr = false; continue; }
+    if (c === '"' || c === "'") { inStr = true; strCh = c; seg += c; continue; }
+    if (c === '{') { depth++; seg += c; continue; }
+    if (c === '}') { depth--; seg += c; if (depth === 0) { entries.push(seg); seg = ''; } continue; }
+    if (c === ']' && depth === 0) break;
+    if (depth > 0) seg += c;
+  }
+  for (const e of entries) {
+    const vid = (e.match(/video_id:\s*['"]([^'"]+)['"]/) || [])[1];
+    const transMatch = e.match(/mp_video_trans_info:\s*(\[[\s\S]*?\])/);
+    if (!vid || !transMatch) continue;
+    const fmts = [...transMatch[1].matchAll(/\{([^{}]*?)\}/g)]
+      .map(mm => {
+        const url = (mm[1].match(/url:\s*['"]([^'"]+)['"]/) || [])[1];
+        const width = Number((mm[1].match(/width:\s*'?(\d+)'?/) || [])[1] || 0);
+        const height = Number((mm[1].match(/height:\s*'?(\d+)'?/) || [])[1] || 0);
+        const quality = Number((mm[1].match(/video_quality_level:\s*'?(\d+)'?/) || [])[1] || 0);
+        return { url, width, height, quality };
+      })
+      .filter(f => f.url);
+    if (!fmts.length) continue;
+    fmts.sort((a, b) => (b.quality - a.quality) || (b.width - a.width));
+    out.push({ vid, url: fmts[0].url, width: fmts[0].width, height: fmts[0].height });
+  }
+  return out;
+}
+
+/** 下载 MP4(走代理,带微信 Referer)→ 上传 COS videos/,失败返回 null。 */
+async function downloadVideoToCos(url: string, baseName: string, idx: number): Promise<string | null> {
+  if (!isCosEnabled()) return null;
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    Accept: 'video/*,*/*;q=0.8',
+    Referer: 'https://mp.weixin.qq.com/',
+  };
+  const agents: any[] = [];
+  if (USE_PROXY) { try { agents.push(new HttpsProxyAgent(PROXY_URL)); } catch { /* ignore */ } }
+  agents.push(undefined);
+  let buf: Buffer | null = null;
+  for (const agent of agents) {
+    try {
+      const res = await axios.get(url, { responseType: 'arraybuffer', timeout: 60000, maxRedirects: 5, httpsAgent: agent, headers });
+      const b = Buffer.from(res.data);
+      if (b.length < 10000) continue; // HTML error page etc.
+      buf = b;
+      break;
+    } catch { /* try next */ }
+  }
+  if (!buf) { console.warn(`[video] download failed: ${url.slice(0, 80)}…`); return null; }
+  const fileName = `${baseName}_vid${idx}.mp4`;
+  const localPath = path.join(BASE, 'data', 'videos', fileName);
+  const key = `videos/${fileName}`;
+  try {
+    fs.writeFileSync(localPath, buf);
+    if (!(await cosObjectExists(key))) {
+      await uploadToCos(localPath, key, 'video/mp4', 'video');
+    }
+    fs.unlinkSync(localPath);
+    return cosUrl(key);
+  } catch (err) {
+    try { fs.unlinkSync(localPath); } catch { /* ignore */ }
+    console.warn(`[video] COS upload failed: ${err instanceof Error ? err.message : err}`);
+    return null;
+  }
+}
+
 const NEW_CSS = `\n    /* migrated wechat media embed styles */\n    .wechat-video-box { position: relative; margin: 20px 0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 12px var(--shadow-sm); background: #000; min-height: 160px; }\n    .wechat-video-link { position: relative; display: block; text-decoration: none; }\n    .wechat-video-box .tweet-inline-img { display: block; width: 100%; height: auto; margin: 0; border-radius: 0; box-shadow: none; }\n    .wechat-video-play { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 64px; height: 64px; border-radius: 50%; background: rgba(0,0,0,0.55); border: 2px solid rgba(255,255,255,0.85); color: #fff; font-size: 26px; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 16px rgba(0,0,0,0.4); -webkit-tap-highlight-color: transparent; }\n    .wechat-video-tip { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); padding: 3px 10px; border-radius: 12px; background: rgba(0,0,0,0.55); color: #fff; font-size: 12px; line-height: 1.6; white-space: nowrap; }\n    .wechat-videosnap-card { display: flex; align-items: flex-start; gap: 10px; margin: 20px 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }\n    .wechat-videosnap-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }\n    .wechat-videosnap-main { flex: 1; min-width: 0; }\n    .wechat-videosnap-nick { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 2px; }\n    .wechat-videosnap-desc { font-size: 13px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }\n    .wechat-videosnap-type { flex-shrink: 0; align-self: flex-start; padding: 2px 8px; border-radius: 10px; font-size: 11px; color: var(--accent); background: var(--accent-bg); white-space: nowrap; }\n`;
 
 function injectCssIfMissing(html: string): string | null {
@@ -138,7 +249,17 @@ async function main() {
   // 存量热链封面: .wechat-video-box 里的 mmbiz.qpic.cn <img>
   const hotlinkCoverRe = /(<section class="wechat-video-box">[\s\S]*?<a class="wechat-video-link" href="[^"]*"[^>]*>)(<img src="https:\/\/mmbiz\.qpic\.cn\/[^"]+)([^>]*>)/g;
 
-  let filesChanged = 0, iframes = 0, snaps = 0, coversUploaded = 0, cssInjected = 0;
+  // meta: fileName → 原文 URL(重抓文章解析 MP4 用)
+  const metaByFile = new Map<string, string>();
+  const metaPath = path.join(BASE, 'data', 'meta.json');
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      for (const a of meta) if (a.fileName && a.tweetUrl) metaByFile.set(a.fileName, a.tweetUrl);
+    } catch { /* ignore */ }
+  }
+
+  let filesChanged = 0, iframes = 0, snaps = 0, coversUploaded = 0, cssInjected = 0, videosInline = 0;
 
   for (const file of files) {
     const filePath = path.join(ARTICLES_DIR, file);
@@ -223,6 +344,38 @@ async function main() {
     const cssRes = injectCssIfMissing(html);
     if (cssRes !== null) { html = cssRes; cssInjected++; changed = true; }
 
+    // 5) 存量 .wechat-video-box → 内嵌 <video>: 重抓文章 → 解析 MP4 → 下载 → COS
+    const boxRe = /<section class="wechat-video-box">[\s\S]*?<\/section>/g;
+    boxRe.lastIndex = 0;
+    const boxes = [...html.matchAll(boxRe)];
+    if (boxes.length > 0) {
+      const metaUrl = metaByFile.get(file);
+      if (metaUrl && /mp\.weixin\.qq\.com/.test(metaUrl)) {
+        const page = await fetchPage(metaUrl);
+        if (page) {
+          const vidMap = new Map(parseWechatVideoInfos(page).map(v => [v.vid, v]));
+          for (let bi = 0; bi < boxes.length; bi++) {
+            const b = boxes[bi];
+            const vid = (b[0].match(/vid=([a-zA-Z0-9_]+)/) || [])[1];
+            const cover = (b[0].match(/<img src="([^"]+)"/) || [])[1];
+            const info = vid ? vidMap.get(vid) : null;
+            if (!info) continue;
+            const mp4 = info.url.replace(/^http:\/\//, 'https://').replace(/\\x26amp;/g, '&').replace(/&amp;/g, '&');
+            const cosMp4 = await downloadVideoToCos(mp4, baseName, 100 + bi);
+            if (cosMp4) {
+              const poster = cover ? ` poster="${escapeHtmlAttr(cover)}"` : '';
+              const vtag = `<video src="${escapeHtmlAttr(cosMp4)}"${poster} controls preload="metadata" class="tweet-inline-video"></video>`;
+              html = html.replace(b[0], vtag);
+              videosInline++;
+              changed = true;
+            } else {
+              console.warn(`[skip] ${file} — video ${vid} MP4 download failed, keeping poster box`);
+            }
+          }
+        }
+      }
+    }
+
     if (changed) {
       try {
         fs.writeFileSync(filePath, html, 'utf8');
@@ -242,7 +395,7 @@ async function main() {
     }
   }
 
-  console.log(`\nDone: ${iframes} video iframe(s) + ${snaps} videosnap embed(s), ${coversUploaded} cover→COS, ${cssInjected} css, across ${filesChanged} file(s)`);
+  console.log(`\nDone: ${iframes} video iframe(s) + ${snaps} videosnap embed(s), ${coversUploaded} cover→COS, ${videosInline} box→inline video, ${cssInjected} css, across ${filesChanged} file(s)`);
 }
 
 main();

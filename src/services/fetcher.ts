@@ -1794,6 +1794,61 @@ function decodeHtmlEntities(s: string): string {
     .replace(/&#39;/g, "'");
 }
 
+/**
+ * 从微信文章完整 HTML 解析 video_page_infos —— 每个视频的真实 MP4 地址就嵌在这里
+ * (带 dis_k/dis_t/auth_key 签名, 有效期短, 需抓取后立即下载)。
+ * 结构: video_page_infos: [ { video_id: 'wxv_...', mp_video_trans_info: [ {url, width, height, video_quality_level...}, ... ] } ]
+ * 返回每个视频的最佳清晰度 MP4。
+ */
+function parseWechatVideoInfos(html: string): Array<{ vid: string; url: string; width: number; height: number }> {
+  const out: Array<{ vid: string; url: string; width: number; height: number }> = [];
+  const start = html.indexOf('video_page_infos:');
+  if (start < 0) return out;
+  const arrStart = html.indexOf('[', start);
+  if (arrStart < 0) return out;
+
+  // 平衡括号解析外层 video_page_infos 数组里的每个 {…} 条目(含深层嵌套格式对象)
+  const entries: string[] = [];
+  let seg = '', depth = 0, inStr = false, strCh = '';
+  for (let i = arrStart; i < html.length; i++) {
+    const c = html[i];
+    if (inStr) {
+      seg += c;
+      if (c === strCh && html[i - 1] !== '\\') inStr = false;
+      continue;
+    }
+    if (c === '"' || c === "'") { inStr = true; strCh = c; seg += c; continue; }
+    if (c === '{') { depth++; seg += c; continue; }
+    if (c === '}') {
+      depth--; seg += c;
+      if (depth === 0) { entries.push(seg); seg = ''; }
+      continue;
+    }
+    if (c === ']' && depth === 0) break;
+    if (depth > 0) seg += c;
+  }
+
+  for (const e of entries) {
+    const vid = (e.match(/video_id:\s*['"]([^'"]+)['"]/) || [])[1];
+    const transMatch = e.match(/mp_video_trans_info:\s*(\[[\s\S]*?\])/);
+    if (!vid || !transMatch) continue;
+    // 每档清晰度一个 {…}, 取最高 quality / 最宽
+    const fmts = [...transMatch[1].matchAll(/\{([^{}]*?)\}/g)]
+      .map(m => {
+        const url = (m[1].match(/url:\s*['"]([^'"]+)['"]/) || [])[1];
+        const width = Number((m[1].match(/width:\s*'?(\d+)'?/) || [])[1] || 0);
+        const height = Number((m[1].match(/height:\s*'?(\d+)'?/) || [])[1] || 0);
+        const quality = Number((m[1].match(/video_quality_level:\s*'?(\d+)'?/) || [])[1] || 0);
+        return { url, width, height, quality };
+      })
+      .filter(f => f.url);
+    if (!fmts.length) continue;
+    fmts.sort((a, b) => (b.quality - a.quality) || (b.width - a.width));
+    out.push({ vid, url: fmts[0].url, width: fmts[0].width, height: fmts[0].height });
+  }
+  return out;
+}
+
 /** Escape a URL for embedding in an HTML attribute value. */
 function escapeHtmlAttr(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1990,13 +2045,14 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     return `[IMG:${photos.length - 1}]`;
   });
 
-  // Convert WeChat video iframes (video_iframe) into clickable poster boxes.
-  // The iframe has no src (only data-src) and is initialized by the article
-  // page's own JS; outside mp.weixin.qq.com it renders a blank box. The
-  // readtemplate player page won't init standalone (verified) and the mp4 can't
-  // be resolved via public API (anti-bot). So render the video cover image —
-  // pushed into photos[] so it goes through the normal download→COS pipeline —
-  // wrapped in a link that opens the WeChat video player page. Never blank.
+  // WeChat article videos: real MP4 URLs are embedded in the article page's
+  // video_page_infos JS (per-vid, multi-quality, signed). Parse them and render
+  // [VIDEO:N] markers so saveTweet downloads→COS and the renderer emits an
+  // inline <video> (same as Twitter videos). If a vid has no MP4, fall back to a
+  // poster box that links to the WeChat player page.
+  const wechatVideos: TweetVideo[] = [];
+  const wechatVidInfo = parseWechatVideoInfos(html);
+  const wechatVidMap = new Map(wechatVidInfo.map(v => [v.vid, v]));
   text = text.replace(/<iframe\b[^>]*\bvideo_iframe\b[^>]*\/?>(?:<\/iframe>)?/gi, (m) => {
     const coverAttr = m.match(/\bdata-cover="([^"]*)"/);
     const srcAttr = m.match(/\bdata-src="([^"]*)"/);
@@ -2010,6 +2066,15 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
       }
       cover = cover.replace(/^\/\//, 'https://').replace(/^http:\/\//, 'https://');
     }
+    // 优先: 该 vid 有真实 MP4 → [VIDEO:N] 内嵌播放
+    const vid = mpvidAttr ? decodeHtmlEntities(mpvidAttr[1]) : ((srcAttr ? srcAttr[1] : '').match(/vid=([a-zA-Z0-9_]+)/) || [])[1];
+    if (vid && wechatVidMap.has(vid)) {
+      const v = wechatVidMap.get(vid)!;
+      const mp4 = v.url.replace(/^http:\/\//, 'https://').replace(/\\x26amp;/g, '&').replace(/&amp;/g, '&');
+      wechatVideos.push({ url: mp4, thumbnail_url: cover, width: v.width, height: v.height });
+      return `[VIDEO:${wechatVideos.length - 1}]`;
+    }
+    // 回退: 封面跳转盒(无 MP4 或解析失败)
     let videoUrl = '';
     if (srcAttr) {
       videoUrl = decodeHtmlEntities(srcAttr[1]);
@@ -2088,7 +2153,7 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     retweets: shareNum,
     replies: commentNum,
     views: finalReadNum,
-    media: photos.length > 0 ? { photos } : undefined,
+    media: photos.length > 0 || wechatVideos.length > 0 ? { photos, videos: wechatVideos } : undefined,
     sourceType: 'wechat',
   };
 }
