@@ -14,6 +14,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import axios from 'axios';
+import hljs from 'highlight.js';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { isCosEnabled, uploadToCos, cosObjectExists, cosUrl, type CosKind } from '../src/services/cos';
 
@@ -237,6 +238,64 @@ function videosnapCard(m: string): string | null {
   return `<section class="wechat-videosnap-card"><img class="wechat-videosnap-avatar" src="${escapeHtmlAttr(avatar)}" alt="" loading="lazy" /><div class="wechat-videosnap-main"><div class="wechat-videosnap-nick">${escapeHtmlAttr(nick)}</div><div class="wechat-videosnap-desc">${escapeHtmlAttr(descText)}</div></div><span class="wechat-videosnap-type">${typeLabel}</span></section>`;
 }
 
+/** 轻量代码格式化:JSON 美化,其余行尾/空行归一。 */
+function formatWechatCode(code: string, lang: string): string {
+  if (lang === 'json' || lang === 'jsonc') {
+    try { return JSON.stringify(JSON.parse(code), null, 2); } catch { /* keep */ }
+  }
+  return code
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(l => l.replace(/[ \t]+$/, ''))
+    .join('\n')
+    .replace(/^\n+/, '')
+    .replace(/\n+$/, '');
+}
+
+/** 微信旧式代码块(<pre class="language-xxx"><code> 无 hljs token) → hljs 高亮。
+ *  中文/假名/谚文内容疑似 prompt 散文(微信标签常标错,如中文标成 css)→ 不高亮,
+ *  否则误染一堆无关 token。纯 ASCII 真代码才用语言标签高亮。 */
+function highlightLegacyWechatCodeBlocks(text: string): string {
+  const un = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+  return text.replace(/<pre class="language-([a-z0-9_+-]+)"[^>]*><code>([\s\S]*?)<\/code><\/pre>/g, (full, lang, escaped) => {
+    if (/hljs-/.test(full)) return full; // already tokenized
+    const code = formatWechatCode(un(escaped), lang);
+    if (/[一-鿿぀-ヿ가-힯]/.test(code)) {
+      try { return `<pre><code class="hljs language-plaintext">${hljs.highlight(code, { language: 'plaintext' }).value}</code></pre>`; } catch { return full; }
+    }
+    const safeLang = /^[a-zA-Z0-9_+-]+$/.test(lang) ? lang : '';
+    if (safeLang && hljs.getLanguage(safeLang)) {
+      try { return `<pre><code class="hljs language-${safeLang}">${hljs.highlight(code, { language: safeLang }).value}</code></pre>`; } catch { /* fall through */ }
+    }
+    try { return `<pre><code class="hljs">${hljs.highlightAuto(code).value}</code></pre>`; } catch { /* fall through */ }
+    return full;
+  });
+}
+
+/** 微信新式代码块(三点标题栏 + 语言标签) → 标准高亮 <pre><code>,与 fetcher 一致。 */
+function transformWechatCodeBlocks(text: string): string {
+  const re = /<section style="margin:0 0 20px;border-radius:8px;overflow:hidden[^"]*"[^>]*>([\s\S]*?<section style="padding:11px 14px;">)([\s\S]*?)<\/section><\/section>/g;
+  return text.replace(re, (full, head: string, codeInner: string) => {
+    const lang = (head.match(/Consolas,Monaco,monospace;"><span leaf="">([^<]{1,20})<\/span>/) || [])[1] || '';
+    const lines: string[] = [];
+    const lr = /<span leaf="">([\s\S]*?)<\/span>/g;
+    let lm: RegExpExecArray | null;
+    while ((lm = lr.exec(codeInner)) !== null) lines.push(lm[1]);
+    const code = formatWechatCode(lines.join('\n'), lang);
+    const safeLang = /^[a-zA-Z0-9_+-]+$/.test(lang) ? lang : '';
+    if (safeLang && hljs.getLanguage(safeLang)) {
+      try {
+        return `<pre><code class="hljs language-${safeLang}">${hljs.highlight(code, { language: safeLang }).value}</code></pre>`;
+      } catch { /* fall through */ }
+    }
+    try {
+      return `<pre><code class="hljs">${hljs.highlightAuto(code).value}</code></pre>`;
+    } catch { /* fall through */ }
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<pre><code>${esc(code)}</code></pre>`;
+  });
+}
+
 async function main() {
   if (!fs.existsSync(ARTICLES_DIR)) {
     console.error('articles dir missing:', ARTICLES_DIR);
@@ -259,7 +318,7 @@ async function main() {
     } catch { /* ignore */ }
   }
 
-  let filesChanged = 0, iframes = 0, snaps = 0, coversUploaded = 0, cssInjected = 0, videosInline = 0;
+  let filesChanged = 0, iframes = 0, snaps = 0, coversUploaded = 0, cssInjected = 0, videosInline = 0, codeBlocks = 0;
 
   for (const file of files) {
     const filePath = path.join(ARTICLES_DIR, file);
@@ -376,6 +435,24 @@ async function main() {
       }
     }
 
+    // 6) 微信新式代码块(三点标题栏 + 语言标签) → 高亮 <pre><code> + 格式化
+    const beforeCode = html;
+    html = transformWechatCodeBlocks(html);
+    if (html !== beforeCode) {
+      const n = (beforeCode.match(/<section style="margin:0 0 20px;border-radius:8px;overflow:hidden[^"]*"/g) || []).length;
+      codeBlocks += n;
+      changed = true;
+    }
+
+    // 7) 微信旧式代码块(<pre class="language-xxx"><code>) → hljs 高亮(中文 prompt 不高亮)
+    const beforeLegacy = html;
+    html = highlightLegacyWechatCodeBlocks(html);
+    if (html !== beforeLegacy) {
+      const n = (beforeLegacy.match(/<pre class="language-[a-z0-9_+-]+"[^>]*><code>/g) || []).length;
+      codeBlocks += n;
+      changed = true;
+    }
+
     if (changed) {
       try {
         fs.writeFileSync(filePath, html, 'utf8');
@@ -395,7 +472,7 @@ async function main() {
     }
   }
 
-  console.log(`\nDone: ${iframes} video iframe(s) + ${snaps} videosnap embed(s), ${coversUploaded} cover→COS, ${videosInline} box→inline video, ${cssInjected} css, across ${filesChanged} file(s)`);
+  console.log(`\nDone: ${iframes} video iframe(s) + ${snaps} videosnap embed(s), ${coversUploaded} cover→COS, ${videosInline} box→inline video, ${codeBlocks} code block(s) highlighted, ${cssInjected} css, across ${filesChanged} file(s)`);
 }
 
 main();

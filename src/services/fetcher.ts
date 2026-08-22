@@ -1,4 +1,5 @@
 import axios from 'axios';
+import hljs from 'highlight.js';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { getFxTwitterApiUrl, parseTweetUrl, generateWebPageId } from '../utils/url';
 import type { ParsedTweetUrl } from '../utils/url';
@@ -1849,6 +1850,49 @@ function parseWechatVideoInfos(html: string): Array<{ vid: string; url: string; 
   return out;
 }
 
+/** 轻量代码格式化:JSON 美化(零依赖),其余做行尾/空行归一。不引入重依赖(prettier)。 */
+function formatWechatCode(code: string, lang: string): string {
+  if (lang === 'json' || lang === 'jsonc') {
+    try { return JSON.stringify(JSON.parse(code), null, 2); } catch { /* keep as-is */ }
+  }
+  return code
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(l => l.replace(/[ \t]+$/, ''))
+    .join('\n')
+    .replace(/^\n+/, '')
+    .replace(/\n+$/, '');
+}
+
+/**
+ * 微信新式代码块 → 标准高亮 <pre><code>。
+ * 微信把代码块渲染成「三点窗口标题栏 + 语言标签」+ <p><span leaf> 拆行的代码,
+ * 标题栏是纯装饰,脱离公众号页面显得突兀。这里去掉标题栏,提取语言标签,
+ * 拼接代码、格式化后用 highlight.js 高亮(与 markdown 文章一致)。
+ */
+function transformWechatCodeBlocks(text: string): string {
+  const re = /<section style="margin:0 0 20px;border-radius:8px;overflow:hidden[^"]*"[^>]*>([\s\S]*?<section style="padding:11px 14px;">)([\s\S]*?)<\/section><\/section>/g;
+  return text.replace(re, (full, head: string, codeInner: string) => {
+    const lang = (head.match(/Consolas,Monaco,monospace;"><span leaf="">([^<]{1,20})<\/span>/) || [])[1] || '';
+    const lines: string[] = [];
+    const lr = /<span leaf="">([\s\S]*?)<\/span>/g;
+    let lm: RegExpExecArray | null;
+    while ((lm = lr.exec(codeInner)) !== null) lines.push(lm[1]);
+    const code = formatWechatCode(lines.join('\n'), lang);
+    const safeLang = /^[a-zA-Z0-9_+-]+$/.test(lang) ? lang : '';
+    if (safeLang && hljs.getLanguage(safeLang)) {
+      try {
+        return `<pre><code class="hljs language-${safeLang}">${hljs.highlight(code, { language: safeLang }).value}</code></pre>`;
+      } catch { /* fall through */ }
+    }
+    try {
+      return `<pre><code class="hljs">${hljs.highlightAuto(code).value}</code></pre>`;
+    } catch { /* fall through */ }
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<pre><code>${esc(code)}</code></pre>`;
+  });
+}
+
 /** Escape a URL for embedding in an HTML attribute value. */
 function escapeHtmlAttr(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -2106,6 +2150,9 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     const descText = type === 'live' && intro ? `${desc} · ${intro}` : desc;
     return `<section class="wechat-videosnap-card"><img class="wechat-videosnap-avatar" src="${escapeHtmlAttr(avatar)}" alt="" loading="lazy" /><div class="wechat-videosnap-main"><div class="wechat-videosnap-nick">${escapeHtmlAttr(nick)}</div><div class="wechat-videosnap-desc">${escapeHtmlAttr(descText)}</div></div><span class="wechat-videosnap-type">${typeLabel}</span></section>`;
   });
+
+  // 微信新式代码块:去三点标题栏 + highlight.js 高亮 + 轻量格式化
+  text = transformWechatCodeBlocks(text);
 
   const id = extractWechatId(url);
 

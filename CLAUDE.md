@@ -69,6 +69,13 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **CSS 记忆点**: `.wechat-video-box`/`.wechat-videosnap-card` 只在 `renderTweetHtml()` 的 style 块（索引页无文章正文样式）
 - **已知残留**: 少数微信文章普通图片仍热链 mmbiz（保存时下载失败的 fallback），非空视频问题，不处理
 
+### 微信代码块处理（新式标题栏 / 旧式 pre）
+
+- **新式代码块**（`<section style="margin:0 0 20px;border-radius:8px;overflow:hidden">` 三点窗口标题栏 + 语言标签）: 脱离公众号页面标题栏很突兀。`transformWechatCodeBlocks()` 去掉标题栏、提取语言标签、拼接 `<p><span leaf>` 拆行的代码、`formatWechatCode()` 轻量格式化（JSON 用 `JSON.stringify(obj,null,2)` 美化,其余行尾/空行归一,不引入 prettier）、`hljs.highlight` 高亮 → `<pre><code class="hljs language-xxx">`
+- **旧式代码块**（`<pre class="language-xxx"><code>` 由 `normalizeWechatCodeSnippets` 产出）: 无 hljs token。`highlightLegacyWechatCodeBlocks()` 补高亮
+- **中文 prompt 保护**: **微信语言标签常标错**（中文 prompt 被标成 css/其它）。代码含中日韩字符(疑似散文)一律不高亮 → `language-plaintext` 纯文本,避免误染一堆无关 token。`highlightAuto` 也不可靠(python→isbl、bash→stylus),别用它
+- **改提示词/高亮后回归**: 输入含 `<`/`&` 的代码 hljs 会自动转义,注意 `&amp;` 双转义
+
 ### 更新流程
 
 ```bash
