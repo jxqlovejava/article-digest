@@ -8,6 +8,7 @@ import type { FetchedTweet, TweetPhoto, TweetVideo } from './fetcher';
 import { deriveTitle } from './fetcher';
 import { insertArticle as insertSearchArticle, deleteArticle as deleteSearchArticle, syncMeta as syncSearchMeta, generateEmbedding } from './search';
 import { extractOpinions } from './opinions';
+import { generateArticleSummary } from './summary';
 import { normalizeScrapedText, normalizeAuthorField } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
 import { translateMarkdown, isNonChinese } from './translate';
@@ -1420,6 +1421,8 @@ interface ArticleMeta {
   unread?: boolean;
   /** 隐藏子文章:被其他文章引用而自动存档,从列表页/搜索排除,但保留本地页面供链接打开 */
   hidden?: boolean;
+  /** 100-200 字中文摘要(摘要层,递进式 RAG 的摘要级);由 summary.ts 异步生成 */
+  summary?: string;
   likes?: number;
   retweets?: number;
   replies?: number;
@@ -3378,6 +3381,11 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
       // Extract opinions asynchronously (don't block save)
       extractOpinions(metaEntry.fileName).catch(err =>
         console.error('[saveTweet] Opinion extraction failed:', err instanceof Error ? err.message : err));
+      // 摘要层:中文文章保存即生成;外文文章等翻译完成后由 translateArticleContent force 重新生成
+      if (tweet.sourceType === 'wechat' || !isNonChinese(tweet.text.replace(/<[^>]+>/g, ''))) {
+        generateArticleSummary(metaEntry.fileName).catch(err =>
+          console.error('[saveTweet] Summary generation failed:', err instanceof Error ? err.message : err));
+      }
     } catch (err) {
       console.error('[saveTweet] Search index update failed:', err instanceof Error ? err.message : err);
     }
@@ -3668,6 +3676,10 @@ type TextSeg = Extract<Seg, { tag: false }>;
   } catch (err) {
     console.error(`[async-translate] glossary update failed: ${err instanceof Error ? err.message : err}`);
   }
+
+  // 翻译完成 → 基于中文正文 force 重新生成摘要(外文文章保存时跳过,等此刻)
+  generateArticleSummary(htmlFileName, { force: true }).catch(err =>
+    console.error(`[async-translate] summary regen failed: ${err instanceof Error ? err.message : err}`));
 
   console.log(`[async-translate] ${htmlFileName} → zh`);
 }

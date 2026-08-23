@@ -76,6 +76,13 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **中文 prompt 保护**: **微信语言标签常标错**（中文 prompt 被标成 css/其它）。代码含中日韩字符(疑似散文)一律不高亮 → `language-plaintext` 纯文本,避免误染一堆无关 token。`highlightAuto` 也不可靠(python→isbl、bash→stylus),别用它
 - **改提示词/高亮后回归**: 输入含 `<`/`&` 的代码 hljs 会自动转义,注意 `&amp;` 双转义
 
+### 摘要层与递进式 RAG（借鉴 ai-research-os 索引→摘要→原文）
+
+- **摘要层**: 每篇 100-200 字中文摘要存 `meta.json` 的 `summary` 字段。生成时机: 中文文章保存即生成;外文文章等 `translateArticleContent` 完成后 force 重生成(基于中文正文);30 分钟补偿扫描 `scanMissingSummaries(4)` 兜底;存量 `npm run backfill:summaries`(`ONLY=<file>` 单篇 force 重跑调 prompt)。Prompt 在 `prompts/summary.md`,输出经 `cleanSummaryOutput` 清洗(去围栏/「摘要:」前缀/引号)+ `looksLikeRefusal` 校验,失败留空等下轮扫描
+- **递进式 RAG**(synthesize.ts): 候选 `QA_CANDIDATES`(12) 篇各带摘要(无摘要回退 `contentKey` 前 200 字),仅前 `QA_FULLTEXT`(3) 篇展开原文摘录 `QA_ARTICLE_CHARS`(1200);摘要级观点 3 条、原文级 5 条。旧 `QA_TOP_K` 仍作别名
+- **问答回流**: `/api/qa` 与 `/api/qa/stream` 结束后 `traceQA()`(question + answerGist 500 字 + sources)写 L1 `data/memory/trace/qa/`;流式要求回答 ≥20 字才记(半截错误流不记)。Surface/eventType 均加 `'qa'`,L2 consolidation prompt 通用无需改
+- **已知既有问题**(2026-08-23 确认存在于 HEAD,与本次无关): `knowledge-api.test.ts` 挂起(express server 不关), `synthesis.test.ts` topic-cluster 用例 1 失败
+
 ### 更新流程
 
 ```bash

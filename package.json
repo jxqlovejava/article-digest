@@ -17,7 +17,8 @@
     "migrate:opinions": "TS_NODE_TRANSPILE_ONLY=true ts-node scripts/migrate-opinions.ts",
     "migrate:hidden": "TS_NODE_TRANSPILE_ONLY=true ts-node scripts/hide-referenced-articles.ts",
     "migrate:lightbox": "node scripts/migrate-lightbox-zoom.js",
-    "setup": "npm run build"
+    "setup": "npm run build",
+    "backfill:summaries": "TS_NODE_TRANSPILE_ONLY=true ts-node scripts/backfill-summaries.ts"
   },
   "dependencies": {
     "axios": "^1.6.0",

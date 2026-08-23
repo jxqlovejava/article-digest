@@ -46,4 +46,19 @@ async function traceDelete(fileName: string): Promise<void> {
   await appendTrace(event);
 }
 
-export { traceArchive, traceRead, traceDelete };
+/**
+ * Emit a trace event for a Q&A interaction (问答回流:提问与回答也沉淀为记忆,
+ * L2 整合后可知用户关心什么、知识库答了什么)。
+ */
+async function traceQA(payload: { question: string; answerGist: string; sources: string[] }): Promise<void> {
+  const event: TraceEvent = {
+    traceId: crypto.randomUUID(),
+    surface: 'qa',
+    eventType: 'qa',
+    payload,
+    timestamp: Date.now(),
+  };
+  await appendTrace(event);
+}
+
+export { traceArchive, traceRead, traceDelete, traceQA };

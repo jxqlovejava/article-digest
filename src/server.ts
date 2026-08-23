@@ -10,7 +10,7 @@ import { extractOpinions, extractAllOpinions, getOpinionsByArticle, linkOpinions
 import { answerQuestion, answerQuestionStream, generateSuggestedQuestions, getOrGenerateSuggestions, useSuggestion } from './services/synthesize';
 import { isLlmEnabled } from './services/llm';
 import { registerKnowledgeRoutes } from './services/knowledge-api';
-import { traceArchive, traceRead } from './services/memory/hooks';
+import { traceArchive, traceRead, traceQA } from './services/memory/hooks';
 
 export function createServer(): express.Express {
   const app = express();
@@ -349,6 +349,25 @@ export function createServer(): express.Express {
   translateScanTimer = setInterval(translateCompensationScan, 30 * 60 * 1000);
   setTimeout(translateCompensationScan, 60 * 1000);
 
+  // 摘要补偿扫描:兜底保存/翻译时 fire-and-forget 失败的摘要 + 存量渐进回填
+  // 每轮上限 4 篇防 LLM 突发;启动延迟 90s(错开翻译扫描)+ 每 30 分钟
+  let summaryScanning = false;
+  async function summaryCompensationScan() {
+    if (summaryScanning) return;
+    summaryScanning = true;
+    try {
+      const { scanMissingSummaries } = require('./services/summary');
+      const res = await scanMissingSummaries(4);
+      if (res.scanned > 0) console.log(`[summary-scan] done: missing ${res.scanned}, generated ${res.generated}`);
+    } catch (err) {
+      console.error('[summary-scan] scan error:', err instanceof Error ? err.message : err);
+    } finally {
+      summaryScanning = false;
+    }
+  }
+  setInterval(summaryCompensationScan, 30 * 60 * 1000);
+  setTimeout(summaryCompensationScan, 90 * 1000);
+
   // ---- Opinion extraction ----
 
   app.post('/api/opinions/extract', async (req, res) => {
@@ -459,6 +478,12 @@ export function createServer(): express.Express {
         contextArticle,
         history: Array.isArray(history) ? history : undefined,
       });
+      // 问答回流:沉淀进 L1 trace,L2 整合后记忆用户关注点(fire-and-forget,不阻塞响应)
+      traceQA({
+        question: question.trim(),
+        answerGist: result.answer.slice(0, 500),
+        sources: result.sources.map(s => s.fileName),
+      }).catch(() => {});
       res.json({ success: true, ...result });
     } catch (err) {
       console.error('[qa] Error:', err instanceof Error ? err.message : err);
@@ -491,11 +516,15 @@ export function createServer(): express.Express {
       (res as { flushHeaders?: () => void }).flushHeaders?.();
     } catch { /* ignore */ }
 
+    let qaAnswer = '';
+    let qaSources: string[] = [];
     try {
       for await (const event of answerQuestionStream(question.trim(), {
         contextArticle,
         history: Array.isArray(history) ? history : undefined,
       })) {
+        if (event.type === 'sources') qaSources = event.sources.map(s => s.fileName);
+        if (event.type === 'delta') qaAnswer += event.delta;
         res.write(
           `event: ${event.type}\ndata: ${JSON.stringify(
             event.type === 'sources'
@@ -515,6 +544,14 @@ export function createServer(): express.Express {
       );
     }
     res.end();
+    // 问答回流:流结束后沉淀(拿到像样回答才记,半截错误流不记)
+    if (qaAnswer.trim().length >= 20) {
+      traceQA({
+        question: question.trim(),
+        answerGist: qaAnswer.trim().slice(0, 500),
+        sources: qaSources,
+      }).catch(() => {});
+    }
   });
 
   app.get('/api/qa/suggestions', async (req, res) => {

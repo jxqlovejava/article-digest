@@ -30,6 +30,16 @@ export interface QaOptions {
   history?: ChatMessage[];
 }
 
+/** 递进式 RAG(借鉴 ai-research-os 索引→摘要→原文三层递进):
+ *  候选层 QA_CANDIDATES 篇各带摘要(~240 字),仅前 QA_FULLTEXT 篇展开原文摘录。
+ *  摘要缺失时回退 meta.contentKey(正文前 200 字),保证未回填文章仍可检索。 */
+const QA_CANDIDATES = Math.max(1, Math.min(20,
+  parseInt(process.env.QA_CANDIDATES || process.env.QA_TOP_K || '12', 10) || 12));
+const QA_FULLTEXT = Math.max(0, Math.min(6,
+  parseInt(process.env.QA_FULLTEXT || '3', 10) || 3));
+const QA_SUMMARY_CHARS = Math.max(80,
+  parseInt(process.env.QA_SUMMARY_CHARS || '240', 10) || 240);
+
 function extractArticlePlainText(html: string): string {
   return html
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
@@ -45,23 +55,44 @@ function extractArticlePlainText(html: string): string {
     .trim();
 }
 
-async function getArticleContext(fileNames: string[]): Promise<Map<string, { text: string; opinions: Opinion[] }>> {
+interface ArticleContext {
+  /** 原文摘录;仅前 QA_FULLTEXT 篇加载,其余为空串 */
+  text: string;
+  /** 摘要(meta.summary),缺失时回退 contentKey(正文前 200 字) */
+  summary: string;
+  opinions: Opinion[];
+}
+
+async function getArticleContext(fileNames: string[]): Promise<Map<string, ArticleContext>> {
   const articlesDir = getArticlesDir();
-  const contextMap = new Map<string, { text: string; opinions: Opinion[] }>();
+  const metaByName = new Map(loadMeta().map(m => [m.fileName, m]));
+  const contextMap = new Map<string, ArticleContext>();
+  // Keep RAG lean: large prompts + Pro stream often mid-abort through proxy
+  const maxChars = parseInt(process.env.QA_ARTICLE_CHARS || '1200', 10);
+  let fullTextBudget = QA_FULLTEXT;
 
   for (const fileName of fileNames) {
-    const htmlPath = path.join(articlesDir, fileName);
-    if (!fs.existsSync(htmlPath)) {
-      console.error('[synthesize] File not found:', htmlPath);
+    const m = metaByName.get(fileName);
+    const summary = (m?.summary || m?.contentKey || '').substring(0, QA_SUMMARY_CHARS);
+
+    let text = '';
+    if (fullTextBudget > 0) {
+      fullTextBudget--;
+      const htmlPath = path.join(articlesDir, fileName);
+      if (!fs.existsSync(htmlPath)) {
+        console.error('[synthesize] File not found:', htmlPath);
+        continue;
+      }
+      const raw = extractArticlePlainText(fs.readFileSync(htmlPath, 'utf-8'));
+      text = raw.length > maxChars ? raw.substring(0, maxChars) + '…' : raw;
+    } else if (!fs.existsSync(path.join(articlesDir, fileName))) {
+      console.error('[synthesize] File not found:', path.join(articlesDir, fileName));
       continue;
     }
-    const html = fs.readFileSync(htmlPath, 'utf-8');
-    const text = extractArticlePlainText(html);
-    // Keep RAG lean: large prompts + Pro stream often mid-abort through proxy
-    const maxChars = parseInt(process.env.QA_ARTICLE_CHARS || '1200', 10);
-    const truncated = text.length > maxChars ? text.substring(0, maxChars) + '…' : text;
-    const opinions = getOpinionsByArticle(fileName).slice(0, 5);
-    contextMap.set(fileName, { text: truncated, opinions });
+
+    // 原文级带 5 条观点,摘要级带 3 条(控 token)
+    const opinions = getOpinionsByArticle(fileName).slice(0, text ? 5 : 3);
+    contextMap.set(fileName, { text, summary, opinions });
   }
 
   console.error('[synthesize] getArticleContext: input', fileNames.length, 'files, output', contextMap.size, 'contexts');
@@ -110,7 +141,7 @@ async function rewriteQueryForRetrieval(question: string, history: ChatMessage[]
 
 function buildRagPrompt(
   question: string,
-  contexts: Map<string, { text: string; opinions: Opinion[] }>,
+  contexts: Map<string, ArticleContext>,
   metaMap: Map<string, { title: string; author: string }>
 ): string {
   const parts: string[] = [];
@@ -121,13 +152,18 @@ function buildRagPrompt(
     const author = meta?.author || 'unknown';
 
     let section = `## ${title} (by ${author})\n`;
+    if (ctx.summary) {
+      section += `Summary: ${ctx.summary}\n`;
+    }
     if (ctx.opinions.length > 0) {
       section += `Key opinions:\n`;
       for (const op of ctx.opinions) {
         section += `- [${op.category}] ${op.content}\n`;
       }
     }
-    section += `\nContent: ${ctx.text}\n`;
+    if (ctx.text) {
+      section += `\nContent: ${ctx.text}\n`;
+    }
     parts.push(section);
   }
 
@@ -144,7 +180,8 @@ const QA_SYSTEM_PROMPT = `你是用户个人知识库的研究助手。仅依据
 4. 引用具体主张时用文章标题点名，不要空泛说「某篇文章」
 5. 资料不足时直接说明知识库未找到相关收藏，不要编造，也不要说成「全世界不知道」
 6. 问题是中文则用中文答，英文则用英文；条理清晰，可用短段落或列表
-7. 写完整再停：论点与必要论据写完，不要半截结束`;
+7. 写完整再停：论点与必要论据写完，不要半截结束
+8. 资料中 Summary 是文章摘要，Content 是原文摘录（仅最相关的几篇附原文）；摘要不要当时事原文逐字引用`;
 
 function buildQaUserMessage(question: string, ragContext: string): string {
   if (ragContext.trim()) {
@@ -238,8 +275,8 @@ async function retrieveTopArticles(
       results = await searchArticles(simplified);
     }
   }
-  // 参考来源：默认 5 篇（再压上下文，降低流式中断）
-  const topK = Math.max(1, Math.min(12, parseInt(process.env.QA_TOP_K || '5', 10) || 5));
+  // 候选层:摘要短、塞得下,默认 12 篇(摘要级);仅前 QA_FULLTEXT 篇展开原文
+  const topK = QA_CANDIDATES;
   console.error(
     '[synthesize] retrieveTopArticles:',
     question.slice(0, 40),

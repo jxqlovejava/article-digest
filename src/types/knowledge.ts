@@ -56,14 +56,14 @@ export interface SelfTestQuestion {
 export interface TraceEvent {
   traceId: string;
   surface: Surface;
-  eventType: 'archive' | 'read' | 'quiz_attempt' | 'review' | 'synthesis' | 'opinion';
+  eventType: 'archive' | 'read' | 'quiz_attempt' | 'review' | 'synthesis' | 'opinion' | 'qa';
   payload: Record<string, unknown>;
   timestamp: number;
 }
 
-export type Surface = 'articles' | 'quiz' | 'opinions' | 'search';
+export type Surface = 'articles' | 'quiz' | 'opinions' | 'search' | 'qa';
 
-export const SURFACES: Surface[] = ['articles', 'quiz', 'opinions', 'search'];
+export const SURFACES: Surface[] = ['articles', 'quiz', 'opinions', 'search', 'qa'];
 
 /** L2: Per-surface consolidated memory entry */
 export interface L2Entry {

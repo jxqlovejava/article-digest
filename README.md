@@ -12,7 +12,8 @@
 - **全文 + 语义搜索**：SQLite FTS5 关键词检索 + 384 维向量语义检索（`@xenova/transformers`），中英文混合查询，标题/作者/正文加权
 - **自动翻译**：非中文 → 中文，多遍流水线（初翻 → 评审 → 精修），术语表注入，原文备份 `.orig.md`
 - **知识管理**：文章知识分类（记忆/概念/流程/设计）、自测题生成、间隔重复复习、跨文章关联、主题聚类、日/周/月综合、三层记忆（L1 痕迹 → L2 整合 → L3 综合）
-- **LLM 问答**：基于收藏库的 RAG 问答（SSE 流式输出）、观点提取与关联、推荐问题
+- **LLM 问答**：基于收藏库的递进式 RAG（候选 12 篇喂摘要 + 相关度最高的 3 篇展开原文，SSE 流式输出）、观点提取与关联、推荐问题
+- **摘要层**：每篇文章异步生成 100–200 字中文摘要（存入 meta.json，prompt 在 `prompts/summary.md`），保存/翻译完成时自动生成，30 分钟补偿扫描兜底，存量可用 `npm run backfill:summaries` 回填
 - **管理能力**：置顶、已读/未读、删除、X 书签 + 点赞自动同步归档（每 5 分钟轮询）
 - **iOS 快捷指令**：分享菜单一键保存（见 `IOS_SHORTCUT_GUIDE.md`）
 - **可选腾讯云 COS 图床**：图片/视频上传 COS，HTML 写公网 URL，上传失败自动回退本地
@@ -131,11 +132,13 @@ public/                          # 静态前端（启动时自动生成/更新 i
 | `KNOWLEDGE_DB_PATH` | 可选 | `data/knowledge.db` | 知识库路径覆盖（测试用） |
 | `MARKITDOWN_PYTHON` / `MARKITDOWN_BIN` | 可选 | `python3` | MarkItDown Python 解释器 |
 | `MARKITDOWN_SCRIPT` | 可选 | `scripts/markitdown_html.py` | MarkItDown 脚本路径覆盖 |
-| `QA_ARTICLE_CHARS` | 可选 | `1200` | QA 单篇文章最多注入字符数 |
+| `QA_ARTICLE_CHARS` | 可选 | `1200` | QA 原文摘录单篇最多注入字符数（仅原文级文章） |
 | `QA_HISTORY_TURNS` | 可选 | `4` | QA 最多携带的历史轮数 |
 | `QA_HISTORY_CHARS` | 可选 | `600` | QA 单轮历史最多字符数 |
 | `QA_MAX_TOKENS` | 可选 | `4096` | QA 回答最大 token（下限 1024） |
-| `QA_TOP_K` | 可选 | `5` | RAG 检索 Top-K（1–12） |
+| `QA_CANDIDATES` | 可选 | `12` | RAG 候选层篇数（摘要级，1–20；旧名 `QA_TOP_K` 仍生效） |
+| `QA_FULLTEXT` | 可选 | `3` | RAG 原文级篇数：相关度最高的前 N 篇展开原文摘录（0–6） |
+| `QA_SUMMARY_CHARS` | 可选 | `240` | QA 单篇摘要最多注入字符数 |
 | `NODE_ENV` | 可选 | 未设置 | 测试用（`test` 跳过部分日志） |
 
 最小示例 `.env`：
@@ -376,3 +379,7 @@ curl -X POST http://localhost:3000/api/archive \
 - [`IOS_SHORTCUT_GUIDE.md`](IOS_SHORTCUT_GUIDE.md) — iOS 快捷指令完整配置
 - `prompts/translate/` — 翻译流水线 prompt（draft / critique / revise）
 - `prompts/comments/` — 作者评论合并 prompt
+
+## 参考
+
+- [iusztinpaul/ai-research-os-workshop](https://github.com/iusztinpaul/ai-research-os-workshop) — 把第二大脑变成由 agent 维护的活研究记忆：本地 AI skills 从 Obsidian 笔记、Readwise 高亮、GitHub 仓库、YouTube 视频、网页链接、PDF 等来源构建可持续积累的 markdown 研究 wiki（raw 来源 → wiki/sources 摘要 → concepts/entities/comparisons 综合页），与本项目的知识管理、三层记忆、跨文章关联思路相通
