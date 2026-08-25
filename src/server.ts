@@ -261,7 +261,7 @@ export function createServer(): express.Express {
       const blockedUrls = loadBlockedUrls();
       const knownUrls = new Set(meta.map(m => m.tweetUrl || ''));
       const [bookmarkUrls, likeUrls] = await Promise.all([
-        fetchBookmarks(20),
+        fetchBookmarks(100, 10),
         fetchLikes(10),
       ]);
       const allUrls = [...new Set([...bookmarkUrls, ...likeUrls])].filter(u => !blockedUrls.has(u));
@@ -302,8 +302,9 @@ export function createServer(): express.Express {
       const blockedUrls = loadBlockedUrls();
       const knownUrls = new Set(meta.map(m => m.tweetUrl || ''));
       // Merge bookmarks + likes, dedup, skip blocked
+      // fetchBookmarks 分页翻取全部书签(默认 100/页 × 5 页),避免只取前 20 导致排名靠后的书签永不同步
       const [bookmarkUrls, likeUrls] = await Promise.all([
-        fetchBookmarks(20),
+        fetchBookmarks(100, 10),
         fetchLikes(10),
       ]);
       const allUrls = [...new Set([...bookmarkUrls, ...likeUrls])].filter(u => !blockedUrls.has(u));

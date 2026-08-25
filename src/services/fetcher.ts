@@ -282,7 +282,7 @@ const DEFAULT_FEATURES = {
 } as Record<string, boolean>;
 
 /** Expand quoted tweets and no-comment retweets so saved pages show real content. */
-async function expandQuoteOrRetweet(tweet: any, depth = 0): Promise<any> {
+export async function expandQuoteOrRetweet(tweet: any, depth = 0): Promise<any> {
   if (depth > 1 || !tweet) return tweet;
 
   /** Try to resolve a link-card tweet (empty text, raw_text is a t.co URL) into article content. */
@@ -357,20 +357,32 @@ async function expandQuoteOrRetweet(tweet: any, depth = 0): Promise<any> {
       }
     }
 
+    // X Article quotes: FxTwitter 把「引用了一篇文章的引用推文」返回成
+    // q.text 是短预览 + q.article.content 含完整正文。预览通常 >30 字，
+    // 上面按 text≤30 重抓的分支和下面的 qNoContent 都覆盖不到——直接解析
+    // q.article（无需额外请求），正文比预览长就采用。
+    let resolved: { title: string; text: string; photos: TweetPhoto[]; videos: TweetVideo[] } | null = null;
+    if (q.article) {
+      const articleData = parseArticleContent(q.article);
+      if ((articleData.text?.trim() || '').length > (q.text?.trim() || '').length) {
+        resolved = articleData;
+      }
+    }
+
     // Still no content (empty or bare URL)? It may be a link-card / X Article whose
     // body FxTwitter does not expose. Check t.co (link-card), article presence,
     // and i/article URL carried in the text itself. Re-evaluate after the refetch above.
     const qNoContent = !q.text?.trim() || /^https?:\/\/\S+$/.test(q.text.trim());
-    if (qNoContent && (q.raw_text?.text?.includes('t.co') || q.article || /(?:x|twitter)\.com\/i\/article\//.test(q.text || ''))) {
-      const resolved = await resolveLinkCard(q);
-      if (resolved) {
-        q = {
-          ...q,
-          text: resolved.text,
-          title: resolved.title,
-          media: { photos: resolved.photos, videos: resolved.videos },
-        };
-      }
+    if (!resolved && qNoContent && (q.raw_text?.text?.includes('t.co') || q.article || /(?:x|twitter)\.com\/i\/article\//.test(q.text || ''))) {
+      resolved = await resolveLinkCard(q);
+    }
+    if (resolved) {
+      q = {
+        ...q,
+        text: resolved.text,
+        title: resolved.title,
+        media: { photos: resolved.photos, videos: resolved.videos },
+      };
     }
 
     if (q.text?.trim()) {
@@ -503,34 +515,15 @@ async function axiosGetWithRetry(url: string, config: Parameters<typeof axios.ge
   throw lastErr;
 }
 
-export async function fetchBookmarks(count = 30): Promise<string[]> {
-  const authToken = process.env.X_AUTH_TOKEN;
-  const ct0 = process.env.X_CT0;
-  if (!authToken || !ct0) return [];
-
-  try {
-    const vars = JSON.stringify({ count, includePromotedContent: false });
-    const res = await axiosGetWithRetry(
-      `https://x.com/i/api/graphql/pLtjrO4ubNh996M_Cubwsg/Bookmarks`,
-      {
-        params: { variables: vars, features: JSON.stringify({}) },
-        headers: {
-          'authorization': 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA',
-          'x-twitter-active-user': 'yes',
-          'x-twitter-client-language': 'en',
-          'x-csrf-token': ct0,
-          'Cookie': `auth_token=${authToken}; ct0=${ct0}`,
-        },
-        timeout: 15000,
-        httpsAgent: getAgent(),
-      },
-      'fetchBookmarks'
-    );
-
-    const urls: string[] = [];
-    const instructions = res.data?.data?.bookmark_timeline_v2?.timeline?.instructions || [];
-    for (const inst of instructions) {
-      for (const entry of inst.entries || []) {
+/** 提取单页 Bookmarks 响应中的推文 URL + bottom cursor */
+function extractBookmarksPage(data: any): { urls: string[]; bottomCursor: string } {
+  const urls: string[] = [];
+  let bottomCursor = '';
+  const instructions = data?.data?.bookmark_timeline_v2?.timeline?.instructions || [];
+  for (const inst of instructions) {
+    for (const entry of inst.entries || []) {
+      const entryId: string = entry.entryId || '';
+      if (entryId.startsWith('tweet-')) {
         const result = entry.content?.itemContent?.tweet_results?.result;
         if (!result) continue;
         // Some tweets are wrapped: { tweet: { core, legacy } }
@@ -543,7 +536,68 @@ export async function fetchBookmarks(count = 30): Promise<string[]> {
         if (screenName) {
           urls.push(`https://x.com/${screenName}/status/${legacy.id_str}`);
         }
+      } else if (entryId.startsWith('cursor-bottom')) {
+        bottomCursor = entry.content?.value || '';
       }
+    }
+  }
+  return { urls, bottomCursor };
+}
+
+/** 单页 Bookmarks 请求(供 fetchBookmarks 分页复用) */
+async function fetchBookmarksPage(count: number, cursor: string): Promise<{ urls: string[]; bottomCursor: string }> {
+  const authToken = process.env.X_AUTH_TOKEN;
+  const ct0 = process.env.X_CT0;
+  if (!authToken || !ct0) return { urls: [], bottomCursor: '' };
+
+  const variables: Record<string, unknown> = { count, includePromotedContent: false };
+  if (cursor) variables.cursor = cursor;
+  const res = await axiosGetWithRetry(
+    `https://x.com/i/api/graphql/pLtjrO4ubNh996M_Cubwsg/Bookmarks`,
+    {
+      params: { variables: JSON.stringify(variables), features: JSON.stringify({}) },
+      headers: {
+        'authorization': 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA',
+        'x-twitter-active-user': 'yes',
+        'x-twitter-client-language': 'en',
+        'x-csrf-token': ct0,
+        'Cookie': `auth_token=${authToken}; ct0=${ct0}`,
+      },
+      timeout: 15000,
+      httpsAgent: getAgent(),
+    },
+    'fetchBookmarks'
+  );
+  return extractBookmarksPage(res.data);
+}
+
+/**
+ * Fetch recent X bookmarks using auth_token. Returns list of tweet URLs.
+ * 单次 API 最多返回 ~100 条,因此按 bottom cursor 分页翻取,确保 20 名之后的书签(尤其最新收藏)不漏。
+ * maxPages 限制翻页数防止失控(每页 100 条,maxPages=5 → 最多 500 条)。
+ */
+export async function fetchBookmarks(count = 100, maxPages = 5): Promise<string[]> {
+  const authToken = process.env.X_AUTH_TOKEN;
+  const ct0 = process.env.X_CT0;
+  if (!authToken || !ct0) return [];
+
+  try {
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    let cursor = '';
+    for (let page = 0; page < maxPages; page++) {
+      const { urls: pageUrls, bottomCursor } = await fetchBookmarksPage(count, cursor);
+      for (const u of pageUrls) {
+        if (!seen.has(u)) {
+          seen.add(u);
+          urls.push(u);
+        }
+      }
+      if (!bottomCursor || pageUrls.length === 0) break;
+      cursor = bottomCursor;
+    }
+    if (urls.length === 0) {
+      console.warn('[fetchBookmarks] 返回 0 条(分页翻完仍无数据) — 可能认证失效或接口变更');
     }
     return urls;
   } catch (err) {
