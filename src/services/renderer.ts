@@ -3392,6 +3392,15 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
   }
 
   await rebuildIndex();
+
+  // 统一触发外文翻译:无论主推文、嵌入推文(hidden 子文章)还是网页,
+  // 只要原文非中文就异步翻译。此前 auto-archive 直接调 saveTweetInternal
+  // 绕过了 server.ts 的翻译触发,导致隐藏子文章保持英文(历史 bug)。
+  if (tweet.sourceType !== 'wechat' && isNonChinese(tweet.text.replace(/<[^>]+>/g, ''))) {
+    translateArticleContent(htmlFileName).catch(err =>
+      console.error(`[async-translate] ${htmlFileName}:`, err instanceof Error ? err.message : err));
+  }
+
   return htmlFileName;
 }
 

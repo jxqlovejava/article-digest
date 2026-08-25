@@ -4,7 +4,7 @@ import path from 'path';
 import { rateLimit } from 'express-rate-limit';
 import { parseTweetUrl } from './utils/url';
 import { fetchTweet, fetchWechatArticle, fetchWebPage, fetchBookmarks, fetchLikes } from './services/fetcher';
-import { saveTweet, isTweetChanged, togglePin, markRead, markUnread, deleteArticle, getPublicDir, getArticlesDir, getImagesDir, getVideosDir, getAvatarsDir, loadMeta, loadBlockedUrls, translateArticleContent } from './services/renderer';
+import { saveTweet, isTweetChanged, togglePin, markRead, markUnread, deleteArticle, getPublicDir, getArticlesDir, getImagesDir, getVideosDir, getAvatarsDir, loadMeta, loadBlockedUrls } from './services/renderer';
 import { searchArticles } from './services/search';
 import { extractOpinions, extractAllOpinions, getOpinionsByArticle, linkOpinions } from './services/opinions';
 import { answerQuestion, answerQuestionStream, generateSuggestedQuestions, getOrGenerateSuggestions, useSuggestion } from './services/synthesize';
@@ -172,9 +172,7 @@ export function createServer(): express.Express {
             text: article.text.substring(0, 100) + (article.text.length > 100 ? '...' : ''),
           },
         });
-        // 异步翻译(不阻塞响应)
-        translateArticleContent(fileName).catch(err =>
-          console.error(`[async-translate] ${fileName}:`, err instanceof Error ? err.message : err));
+        // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
         return;
       } catch (err) {
         console.error('[archive] Web page fetch error:', err);
@@ -207,9 +205,7 @@ export function createServer(): express.Express {
           text: tweet.text.substring(0, 100) + (tweet.text.length > 100 ? '...' : ''),
         },
       });
-      // 异步翻译(不阻塞响应)
-      translateArticleContent(fileName).catch(err =>
-        console.error(`[async-translate] ${fileName}:`, err instanceof Error ? err.message : err));
+      // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
     } catch (err) {
       console.error('[archive] Error:', err);
       const message = err instanceof Error ? err.message : 'Unknown error';
@@ -275,9 +271,7 @@ export function createServer(): express.Express {
           if (!isTweetChanged(parsed.tweetId, { id: parsed.tweetId, text: '' } as any)) continue;
           const tweet = await fetchTweet(parsed);
           const fileName = await saveTweet(tweet);
-          // 异步翻译(不阻塞响应)
-          translateArticleContent(fileName).catch(err =>
-            console.error(`[async-translate] ${fileName}:`, err instanceof Error ? err.message : err));
+          // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
           added++;
           knownUrls.add(url);
         } catch (err) {
@@ -316,9 +310,7 @@ export function createServer(): express.Express {
           if (!isTweetChanged(parsed.tweetId, { id: parsed.tweetId, text: '' } as any)) continue;
           const tweet = await fetchTweet(parsed);
           const fileName = await saveTweet(tweet);
-          // 异步翻译(不阻塞响应)
-          translateArticleContent(fileName).catch(err =>
-            console.error(`[async-translate] ${fileName}:`, err instanceof Error ? err.message : err));
+          // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
           console.log(`[sync] Auto-archived: ${url}`);
           knownUrls.add(url);
         } catch { /* skip failed individual archives */ }
