@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 
-const { expandQuoteOrRetweet } = require('./fetcher') as typeof import('./fetcher');
+const { expandQuoteOrRetweet, parseJinaAiContent } = require('./fetcher') as typeof import('./fetcher');
 
 // 复刻 FxTwitter 对「引用推文 + X Article」的返回形状：
 // 外层推文 text 短、自身无 article；被引用推文 text 是预览（>30 字）、
@@ -70,5 +70,40 @@ describe('expandQuoteOrRetweet — 引用推文带 X Article 时展开全文', (
     };
     const result = await expandQuoteOrRetweet(noArticle);
     assert.ok(result.text.includes(noArticle.quote.text), '无 article 的引用文本应保留');
+  });
+});
+
+describe('parseJinaAiContent — X 页面泛化标题', () => {
+  // 复刻 Jina 对 X 推文页的返回：Title 是页面级 "用户名 (@handle) on X"，
+  // 正文首行是作者块，真正标题在 markdown heading 里（历史 bug：刘多肉标题被污染）。
+  const jinaRaw = `Title: 刘多肉 (@leo_xiaolei) on X
+URL Source: https://x.com/leo_xiaolei/status/2090814252877824234
+Published Time: 2026-08-21T22:52:00.000Z
+
+Markdown Content:
+* [刘多肉](https://x.com/leo_xiaolei) [@leo_xiaolei](https://x.com/leo_xiaolei) [IMG](https://pbs.twimg.com/media/foo.jpg)
+# 【干货教程】36个作品70w粉丝的神级抖音账号，完美复刻
+
+这件事源自最近爆火的抖音账号：不吃下饭菜。截至 2026 年 8 月 21 日，主页只有 36 个作品，粉丝已经接近 70 万。`;
+
+  it('"用户名 (@handle) on X" 泛化标题 → 改用正文首个 markdown 标题', () => {
+    const result = parseJinaAiContent(jinaRaw, {
+      username: 'leo_xiaolei',
+      tweetId: '2090814252877824234',
+      originalUrl: 'https://x.com/leo_xiaolei/status/2090814252877824234',
+    } as any);
+    assert.strictEqual(result.title, '【干货教程】36个作品70w粉丝的神级抖音账号，完美复刻');
+    assert.ok(result.text.includes('这件事源自最近爆火的抖音账号'), '正文应保留');
+  });
+
+  it('带引号的推文标题不被误伤', () => {
+    const raw = `Title: "如何构建优秀的评估" on X\n\nMarkdown Content:\n如何构建优秀的评估\n\n正文内容`;
+    const result = parseJinaAiContent(raw, {
+      username: 'u',
+      tweetId: '1',
+      originalUrl: 'https://x.com/u/status/1',
+    } as any);
+    // 带引号的标题走 quoteMatch 提取,不受泛化标题规则影响
+    assert.strictEqual(result.title, '如何构建优秀的评估');
   });
 });

@@ -763,7 +763,7 @@ function isAvatarUrl(url: string, authorAvatarUrl?: string): boolean {
   return false;
 }
 
-function parseJinaAiContent(rawText: string, parsed: ParsedTweetUrl): { title: string; text: string; photos: TweetPhoto[] } {
+export function parseJinaAiContent(rawText: string, parsed: ParsedTweetUrl): { title: string; text: string; photos: TweetPhoto[] } {
   const photos: TweetPhoto[] = [];
 
   let content = rawText;
@@ -873,8 +873,13 @@ function parseJinaAiContent(rawText: string, parsed: ParsedTweetUrl): { title: s
       .trim();
   }
 
-  if ((!title || title.startsWith('https://t.co/')) && content) {
-    title = deriveTitle(content, 80) || title;
+  // X 页面泛化标题（"用户名 (@handle) on X"）是 profile/推文页的 <title>，不是文章标题。
+  // 命中时优先取正文首个 markdown 标题，再退到 deriveTitle，避免列表里显示成页面标题
+  //（历史 bug：leo_xiaolei_2090814252877824234 标题显示成"刘多肉 (@leo_xiaolei) on X"）。
+  const genericXPageTitle = /\(@[A-Za-z0-9_]+\)\s*on\s+X\s*$/i.test(title || '');
+  if ((!title || title.startsWith('https://t.co/') || genericXPageTitle) && content) {
+    const heading = genericXPageTitle ? content.match(/^#{1,6}\s+(.+)$/m) : null;
+    title = (heading && heading[1].trim()) || deriveTitle(content, 80) || title;
   }
 
   if (!title) {
