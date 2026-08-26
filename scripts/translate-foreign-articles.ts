@@ -27,7 +27,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { isLlmEnabled } from '../src/services/llm';
-import { isNonChinese, translateWithPasses } from '../src/services/translate';
+import { isNonChinese, translateWithPasses, markdownInlineToHtml, normalizeStylizedText } from '../src/services/translate';
 import { insertArticle as insertSearchArticle, generateEmbedding } from '../src/services/search';
 
 const BASE = path.join(__dirname, '..');
@@ -186,13 +186,14 @@ async function translateBatchTexts(items: { text: string; target: { trans?: stri
     if (!isNaN(localI)) translated.set(localI, parts[i + 1].trim());
   }
 
-  // 回填:改变了的才标记
+  // 回填:改变了的才标记。译文自发的 markdown 行内标记(**智能体**)/花体字符
+  // (𝗴𝗶𝘁𝗵𝘂𝗯)先转换成真实标签/ASCII,否则字面星号、花体会原样显示
   for (const [localI, text] of translated) {
     const globalI = idxMap.get(localI);
     if (globalI === undefined) continue;
     const orig = items[globalI].text;
     if (text && decodeEntities(text) !== decodeEntities(orig)) {
-      items[globalI].target.trans = encodeEntities(text);
+      items[globalI].target.trans = markdownInlineToHtml(normalizeStylizedText(encodeEntities(text)));
     }
   }
 }

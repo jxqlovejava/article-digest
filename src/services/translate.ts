@@ -168,6 +168,27 @@ export async function translateWithPasses(text: string, opts?: { noStripMarker?:
   }
 }
 
+/** 数学花体字符 -> ASCII:LLM 译文会自发回显 X 风格花体(𝗴𝗶𝘁𝗵𝘂𝗯 数学粗体
+ *  U+1D400-1D7FF、全角拉丁/数字),输入侧 NFKC 管不住输出侧的幻觉。
+ *  只归一化字母/数字类区间,全角标点(：（）！？)不动--中文排版需要它们。
+ *  案例:Axel_bitblaze69 译文残留 𝗴𝗶𝘁𝗵𝘂𝗯：搜仓库、𝗿𝘂𝗻𝘀: */
+export function normalizeStylizedText(s: string): string {
+  return s.replace(/[\u{1D400}-\u{1D7FF}\u{FF10}-\u{FF19}\u{FF21}-\u{FF3A}\u{FF41}-\u{FF5A}]+/gu,
+    run => run.normalize('NFKC'));
+}
+
+/** 翻译输出的 markdown 行内标记 -> HTML 标签。LLM 给"智能体""终端"这类关键词
+ *  自发改 ** 加粗,但 HTML 块级翻译的回填目标是纯 HTML 文本节点,字面 ** 会
+ *  原样显示(历史 bug:单篇 28 处残留)。输入必须已过 enc() 实体转义,标记内
+ *  内容随之保持转义,插入的标签本身可信。
+ *  只换 **加粗** 和 ~~删除~~;单 * 斜体不碰(CSS 注释装饰 `* xxx *` 会误伤)。
+ *  加粗标记两侧不能紧邻斜杠或反斜杠(glob 通配符里相邻的成对星号会误配对)。 */
+export function markdownInlineToHtml(escaped: string): string {
+  return escaped
+    .replace(/(?<![\/\\])\*\*([^*\n]{1,200})\*\*(?![\/\\])/g, '<strong>$1</strong>')
+    .replace(/~~([^~\n]{1,200})~~/g, '<del>$1</del>');
+}
+
 /** 入口:非中文才翻,分块多遍翻译后按原样拼回 */
 export async function translateMarkdown(text: string): Promise<{ text: string; translated: boolean }> {
   if (!isLlmEnabled() || !isNonChinese(text)) return { text, translated: false };

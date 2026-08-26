@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { looksLikeRefusal, isNonChinese } from './translate';
+import { looksLikeRefusal, isNonChinese, markdownInlineToHtml, normalizeStylizedText } from './translate';
 
 describe('looksLikeRefusal', () => {
   it('catches the four real apology variants from the 2026-08 incident', () => {
@@ -58,5 +58,41 @@ describe('isNonChinese', () => {
     assert.ok(!isNonChinese('2026'));
     assert.ok(!isNonChinese('🚀🔥💪'));
     assert.ok(!isNonChinese(''));
+  });
+});
+
+describe('markdownInlineToHtml', () => {
+  it('converts LLM-added bold markers to strong tags (real residue cases)', () => {
+    // 历史 bug:LLM 给译文关键词自加 ** -> HTML 文本节点字面星号
+    assert.equal(markdownInlineToHtml('它是一个**智能体**。一个真正能自主行动的智能体'), '它是一个<strong>智能体</strong>。一个真正能自主行动的智能体');
+    assert.equal(markdownInlineToHtml('开发者平均每天花费约 **6 美元**。'), '开发者平均每天花费约 <strong>6 美元</strong>。');
+    assert.equal(markdownInlineToHtml('**终端**：原汁原味'), '<strong>终端</strong>：原汁原味');
+    assert.equal(markdownInlineToHtml('**GSD get shit done**（gsd-build）'), '<strong>GSD get shit done</strong>（gsd-build）');
+  });
+
+  it('converts multiple bolds and strikethrough, keeps escaped entities intact', () => {
+    assert.equal(markdownInlineToHtml('a **b** c **d** e'), 'a <strong>b</strong> c <strong>d</strong> e');
+    assert.equal(markdownInlineToHtml('~~删除线~~'), '<del>删除线</del>');
+    assert.equal(markdownInlineToHtml('已转义 &amp; 保留 **x**'), '已转义 &amp; 保留 <strong>x</strong>');
+  });
+
+  it('leaves unmatched/single asterisks alone (globs, CSS decorations)', () => {
+    assert.equal(markdownInlineToHtml('src/api/**/*.ts'), 'src/api/**/*.ts');
+    assert.equal(markdownInlineToHtml('* 内嵌推文引用链接:纯蓝色 *'), '* 内嵌推文引用链接:纯蓝色 *');
+    assert.equal(markdownInlineToHtml('孤立的 ** 星号'), '孤立的 ** 星号');
+  });
+});
+
+describe('normalizeStylizedText', () => {
+  it('converts mathematical alphanumeric and fullwidth latin/digits to ascii', () => {
+    assert.equal(normalizeStylizedText('𝗴𝗶𝘁𝗵𝘂𝗯：搜仓库'), 'github：搜仓库');
+    assert.equal(normalizeStylizedText('𝗿𝘂𝗻𝘀:'), 'runs:');
+    assert.equal(normalizeStylizedText('𝗺𝗮𝘅 𝟱𝘅'), 'max 5x');
+    assert.equal(normalizeStylizedText('Ｆｕｌｌｗｉｄｔｈ'), 'Fullwidth');
+  });
+
+  it('keeps fullwidth punctuation (chinese typography needs it)', () => {
+    assert.equal(normalizeStylizedText('中文标点：（）、！？保持'), '中文标点：（）、！？保持');
+    assert.equal(normalizeStylizedText('全角空格　和逗号，不动'), '全角空格　和逗号，不动');
   });
 });

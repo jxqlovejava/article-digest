@@ -140,6 +140,9 @@ export function normalizeTitle(input: string | null | undefined): string {
   s = s.replace(/^#{1,6}[ \t]+/, '');
   // 去掉可能残留的 markdown 引用/列表标记
   s = s.replace(/^>\s*/, '').replace(/^[-*+]\s+/, '');
+  // 剥 LLM 给标题关键词自加的 ** 加粗对(历史 bug:标题显示字面星号);
+  // 单个不成对的 ** 保留(markdown 教程类标题可能合法含星号)
+  s = s.replace(/\*\*([^*]+)\*\*/g, '$1');
   return s.trim();
 }
 

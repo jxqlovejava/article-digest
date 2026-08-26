@@ -11,7 +11,7 @@ import { extractOpinions } from './opinions';
 import { generateArticleSummary } from './summary';
 import { normalizeScrapedText, normalizeAuthorField, normalizeTitle } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
-import { translateMarkdown, isNonChinese } from './translate';
+import { translateMarkdown, isNonChinese, markdownInlineToHtml, normalizeStylizedText } from './translate';
 
 // ---- Marked setup ----
 const markedRenderer = new Renderer();
@@ -3622,7 +3622,12 @@ type TextSeg = Extract<Seg, { tag: false }>;
         let changed = 0;
         for (let i = 0; i < batch.length; i++) {
           const tr = translated.get(i);
-          if (tr && dec(tr) !== batch[i].text) { batch[i].seg.trans = enc(tr); changed++; }
+          // 译文自发的 markdown 行内标记(**智能体**)/花体字符(𝗴𝗶𝘁𝗵𝘂𝗯)在回填 HTML
+          // 前转换成真实标签/ASCII,否则字面星号、花体会原样显示(历史 bug:28 处/篇)
+          if (tr && dec(tr) !== batch[i].text) {
+            batch[i].seg.trans = markdownInlineToHtml(normalizeStylizedText(enc(tr)));
+            changed++;
+          }
         }
         return changed;
       };
