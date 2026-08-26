@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeScrapedText, normalizeAuthorField } from './textDecode';
+import { normalizeScrapedText, normalizeAuthorField, normalizeTitle } from './textDecode';
 
 describe('normalizeScrapedText', () => {
   it('decodes single HTML entities', () => {
@@ -52,5 +52,25 @@ describe('normalizeScrapedText', () => {
       normalizeScrapedText('he said \\"hello\\"'),
       'he said \\"hello\\"'
     );
+  });
+});
+
+describe('normalizeTitle', () => {
+  it('strips markdown heading markers from translated titles', () => {
+    assert.equal(normalizeTitle('# 第一性原理：产品经理的核心技能'), '第一性原理：产品经理的核心技能');
+    assert.equal(normalizeTitle('# LLM 中的 KV 缓存，清晰详解'), 'LLM 中的 KV 缓存，清晰详解');
+    assert.equal(normalizeTitle('## 二级标题'), '二级标题');
+  });
+  it('keeps hashtags (#无空格不是标题标记)', () => {
+    assert.equal(normalizeTitle('#突破 交易的处理 #价格行为学'), '#突破 交易的处理 #价格行为学');
+    assert.equal(normalizeTitle('#每日推荐 自媒体运营利器'), '#每日推荐 自媒体运营利器');
+  });
+  it('strips stray blockquote/list markers', () => {
+    assert.equal(normalizeTitle('> 引用标题'), '引用标题');
+    assert.equal(normalizeTitle('- 列表标题'), '列表标题');
+  });
+  it('keeps plain titles and decodes entities', () => {
+    assert.equal(normalizeTitle('普通标题'), '普通标题');
+    assert.equal(normalizeTitle('Founder&nbsp;Park'), 'Founder Park');
   });
 });

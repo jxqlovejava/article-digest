@@ -9,7 +9,7 @@ import { deriveTitle } from './fetcher';
 import { insertArticle as insertSearchArticle, deleteArticle as deleteSearchArticle, syncMeta as syncSearchMeta, generateEmbedding } from './search';
 import { extractOpinions } from './opinions';
 import { generateArticleSummary } from './summary';
-import { normalizeScrapedText, normalizeAuthorField } from '../utils/textDecode';
+import { normalizeScrapedText, normalizeAuthorField, normalizeTitle } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
 import { translateMarkdown, isNonChinese } from './translate';
 
@@ -222,7 +222,7 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
   tweet = normalizeTweetFields(tweet);
   const dateStr = formatDate(tweet.created_timestamp);
   const rawTitle = tweet.title || deriveTitle(tweet.text, 80);
-  const title = normalizeScrapedText(rawTitle);
+  const title = normalizeTitle(rawTitle);
 
   // X-style SVG icons (defined locally, used in stats-bar below)
 
@@ -1581,7 +1581,7 @@ function renderIndexHtml(
   const buildList = (articles: ArticleMeta[]) =>
     articles.map((a) => {
       // Normalize before escape so stacked &amp;amp; in meta never double-escapes on index
-      const plainTitle = normalizeScrapedText(a.title || '');
+      const plainTitle = normalizeTitle(a.title || '');
       const plainAuthor = normalizeAuthorField(a.author || '');
       const displayTitle = plainTitle.length > 80 ? plainTitle.substring(0, 80) + '...' : plainTitle;
       const pinnedBadge = a.pinned ? '<span class="pinned-badge">置顶</span>' : '';
@@ -2114,6 +2114,22 @@ function renderIndexHtml(
     const TOTAL_COUNT = ${totalCount};
     let _loadingMore = false;
     let _noMore = articlesData.length >= TOTAL_COUNT;
+    // 启动时拉一遍最新第一页并合入,覆盖服务端嵌入的快照——
+    // 否则异步翻译把文章标题改成中文后,首页列表仍显示翻译前的英文标题
+    // (用户看到"列表英文、点进去中文")。
+    fetch('/api/articles?offset=0&limit=' + 60)
+      .then(function(r) { return r.json(); })
+      .then(function(d) {
+        var fresh = (d && d.items) || [];
+        if (fresh.length) {
+          var merged = fresh.concat(articlesData.filter(function(a) {
+            return !fresh.some(function(f) { return f.fileName === a.fileName; });
+          }));
+          articlesData = merged;
+          renderList();
+        }
+      })
+      .catch(function() { /* 保持嵌入快照 */ });
     function loadMore() {
       if (_loadingMore || _noMore) return;
       // 搜索态下不加载更多(列表已被搜索替换)
@@ -3382,7 +3398,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
   const existing = existingIndex >= 0 ? meta[existingIndex] : null;
   const metaEntry: ArticleMeta = {
     fileName: htmlFileName,
-    title: tweet.title || tweet.text.split('\n')[0].substring(0, 80),
+    title: normalizeTitle(tweet.title) || normalizeTitle(tweet.text.split('\n')[0]).substring(0, 80),
     author: tweet.author.name,
     authorHandle: tweet.author.screen_name,
     authorAvatar: tweet.author.avatar_url?.startsWith('../')
@@ -3641,13 +3657,15 @@ type TextSeg = Extract<Seg, { tag: false }>;
     try {
       const titleTrans = await translateMarkdown(stripTags(origTitle));
       if (titleTrans?.translated) {
-        newTitle = titleTrans.text.split('\n')[0].substring(0, 80);
+        // 剥掉 LLM 常在标题前加的 markdown `# ` 标记(历史 bug: 标题变成
+        // "# 第一性原理：产品经理的核心技能")
+        newTitle = normalizeTitle(titleTrans.text.split('\n')[0]).substring(0, 80);
       }
     } catch (e) {
       console.error(`[async-translate] title translate failed: ${e instanceof Error ? e.message : e}`);
     }
   }
-  if (!newTitle) newTitle = origTitle.substring(0, 80);
+  if (!newTitle) newTitle = normalizeTitle(origTitle).substring(0, 80);
 
   if (newTitle) {
     const ht = enc(newTitle);

@@ -32,6 +32,12 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **视频清晰度**: FxTwitter 的 url 已是最高码率 MP4 档；更高质量只在 HLS(m3u8) 里，需 ffmpeg，未实现
 - **注意**: `package.json` 新增依赖后必须重建 `tweet-base`（`docker build -f Dockerfile.base -t tweet-base:latest .`，apt/pip 层有缓存只跑 npm install）；COS ACL 修改生效有几秒延迟
 
+### 标题清洗（markdown 标记 / 列表一致性）
+
+- **`#` 前缀 bug**: LLM 翻译标题时输出 `# 第一性原理...`（markdown 标题标记），`translateArticleContent` 用 `titleTrans.text.split('\n')[0]` 直接取 → 标题带 `#`。修法: `normalizeTitle()`（textDecode.ts）剥 `^#{1,6}[ \t]+`/`> `/`- `，只剥**带空格的**（`#突破` 这种 hashtag 不剥），应用到翻译标题/保存 meta 标题/渲染 h1/索引显示四处
+- **列表/详情标题不一致**: 异步翻译更新文章标题后，首页嵌入快照仍是旧标题（用户看到"列表英文、点进去中文"）。修法: 客户端初始化时 `fetch('/api/articles?offset=0')` 拉最新第一页合入重渲染；服务端翻译后 `rebuildIndex()` 已同步
+- **存量修复**: `scripts/fix-markdown-titles.ts` 扫描 meta 标题剥 markdown 标记（注意正则要 `# ` 带空格，别误剥 hashtag——已踩坑恢复过 4 篇）
+
 ### 自动翻译（非中文 → 中文）
 
 - **检测**: `translate.ts isNonChinese()` 泛语种——假名(日)/谚文(韩)/拉丁字母主导且汉字 <20% 即非中文（`nonHan < 6` 不翻，防短行误判；短段落也会翻，别再调高阈值）

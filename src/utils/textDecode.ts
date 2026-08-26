@@ -127,6 +127,22 @@ export function normalizeScrapedText(input: string | null | undefined): string {
   return s.trim();
 }
 
+/**
+ * Normalize a *title* field. Unlike normalizeScrapedText this also strips
+ * markdown heading markers (`# `), which LLM translation often leaves at the
+ * start of the output ("# 第一性原理：产品经理的核心技能"). Kept separate so
+ * article-body text (which legitimately contains `#`) is unaffected.
+ */
+export function normalizeTitle(input: string | null | undefined): string {
+  let s = normalizeScrapedText(input);
+  // 只剥"markdown 标题标记 + 空格"(# 后必须有空格才算标题;`#突破` 这种是
+  // hashtag 标签,不能剥)
+  s = s.replace(/^#{1,6}[ \t]+/, '');
+  // 去掉可能残留的 markdown 引用/列表标记
+  s = s.replace(/^>\s*/, '').replace(/^[-*+]\s+/, '');
+  return s.trim();
+}
+
 /** Alias kept for call sites that only need entity decode. */
 export function decodeHtmlEntities(text: string): string {
   return normalizeScrapedText(text);
