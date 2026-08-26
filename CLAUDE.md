@@ -40,7 +40,8 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 
 ### 自动翻译（非中文 → 中文）
 
-- **检测**: `translate.ts isNonChinese()` 泛语种——假名(日)/谚文(韩)/拉丁字母主导且汉字 <20% 即非中文（`nonHan < 6` 不翻，防短行误判；短段落也会翻，别再调高阈值）
+- **检测**: `translate.ts isNonChinese()` 泛语种——假名(日)/谚文(韩)/拉丁字母主导且汉字 <20% 即非中文（`nonHan < 6` 不翻，防短行误判；短段落也会翻，别再调高阈值）。**计数前先 NFKC 归一化**：X 用户爱用花式 Unicode（𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 数学粗体 U+1D400-1D7FF/全角字母），不落 latin 计数 -> 全花式英文被误判"中文"跳过翻译（Axel_bitblaze69 标题+正文块都漏翻）；中文里个别花式字符（𝕏 logo）不受影响
+- **花体输入直接喂 LLM 不可靠**: 输出会保留花体样式、短标题甚至触发提示词结构回显（整段【原文】…【初翻】…【评审意见】…当译文返回）。修法: `translateMarkdown()` 入口 `text.normalize('NFKC')` 后再翻（译文普通字体，原文 `.orig.md` 备份保留）+ `SCAFFOLD_RE` 校验 draft/revise 输出含脚手架标记即回退
 - **多遍流水线**（学 baoyu-translate refined 模式）: 初翻(draft)→评审(critique,只诊断)→精修(revise)；评审输出「无问题」则跳过硬修；任一步失败回退上一稿/原文。Prompt 在 `prompts/translate/*.md`（提示词即代码，改完重跑生效）
 - **术语表**: `data/glossary.json`——命中注入（只注入本文出现的条目），**手编不会被覆盖**；改术语后重跑单篇 `ONLY=<file> npm run translate:foreign`
 - **新文章**: `saveTweet` 渲染前 `translateMarkdown()`，原文备份 `data/articles/<base>.orig.md`

@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { looksLikeRefusal } from './translate';
+import { looksLikeRefusal, isNonChinese } from './translate';
 
 describe('looksLikeRefusal', () => {
   it('catches the four real apology variants from the 2026-08 incident', () => {
@@ -26,5 +26,37 @@ describe('looksLikeRefusal', () => {
     // 合法译文正文中间提到"无法访问链接"不算道歉(只查开头 300 字符且需命中模式)
     const body = '第一段是正常的翻译内容。\n\n'.repeat(20) + '有些人说抱歉，这个故事无法访问链接之外的真相。';
     assert.ok(!looksLikeRefusal(body));
+  });
+});
+
+describe('isNonChinese', () => {
+  it('detects plain english/japanese as non-chinese', () => {
+    assert.ok(isNonChinese('Everything I Learned Using Claude Code for 2 months'));
+    assert.ok(isNonChinese('これは日本語のテキストです'));
+  });
+
+  it('detects chinese as chinese', () => {
+    assert.ok(!isNonChinese('我用 Claude Code 两个月学到的一切'));
+    assert.ok(!isNonChinese('比中转站更赚钱的生意：AI 培训'));
+  });
+
+  it('detects fancy unicode (mathematical bold) english as non-chinese', () => {
+    // X 用户爱用花式字体;历史 bug:数学粗体不落 latin 计数 -> 误判中文跳过翻译
+    // (Axel_bitblaze69_2037978621684621428 标题没翻)
+    assert.ok(isNonChinese('𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 𝗜 𝗟𝗲𝗮𝗿𝗻𝗲𝗱 𝗨𝘀𝗶𝗻𝗴 𝗖𝗹𝗮𝘂𝗱𝗲 𝗖𝗼𝗱𝗲 𝗳𝗼𝗿 𝟮'));
+    assert.ok(isNonChinese('𝕋𝕙𝕖 𝕠𝕡𝕖𝕟 𝕡𝕣𝕠𝕥𝕠𝕔𝕠𝕝 𝕡𝕙𝕚𝕝𝕠𝕤𝕠𝕡𝕙𝕪 𝕠𝕗 𝕤𝕔𝕒𝕝𝕚𝕟𝕘'));
+    assert.ok(isNonChinese('Ｆｕｌｌｗｉｄｔｈ Ｅｎｇｌｉｓｈ Ｔｅｘｔ Ｈｅｒｅ')); // 全角字母
+  });
+
+  it('keeps fancy-unicode-chinese as chinese', () => {
+    // 中文为主、个别花式字符(如 𝕏 logo)不误判
+    assert.ok(!isNonChinese('我们对扩展 𝚏𝚡 的理念：开放协议。'));
+    assert.ok(!isNonChinese('𝕏 .AI:0成本领美国号码 + AI语音代理从0到1搭建指南(附提示词）'));
+  });
+
+  it('keeps short/symbol-only text untranslated', () => {
+    assert.ok(!isNonChinese('2026'));
+    assert.ok(!isNonChinese('🚀🔥💪'));
+    assert.ok(!isNonChinese(''));
   });
 });

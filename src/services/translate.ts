@@ -42,10 +42,15 @@ function glossaryHitsFor(text: string): string {
 
 /** 泛语种非中文检测:假名(日)/谚文(韩)/拉丁(英西法德…)主导即非中文;汉字占比高即中文 */
 export function isNonChinese(text: string): boolean {
-  const kana = (text.match(/[぀-ゟ゠-ヿ]/g) || []).length;
-  const hangul = (text.match(/[가-힯]/g) || []).length;
-  const han = (text.match(/[一-鿿]/g) || []).length;
-  const latin = (text.match(/[A-Za-zÀ-ɏḀ-ỿа-яА-Я]/g) || []).length;
+  // NFKC 归一化后计数:X 用户爱用花式 Unicode(𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 数学粗体 U+1D400-1D7FF、
+  // 全角字母),这些字符不落 latin 计数 -> 全花式英文被误判"中文"跳过翻译
+  // (Axel_bitblaze69_2037978621684621428 标题/正文块都漏翻)。归一化只用于
+  // 检测,不改原文显示。
+  const s = text.normalize('NFKC');
+  const kana = (s.match(/[぀-ゟ゠-ヿ]/g) || []).length;
+  const hangul = (s.match(/[가-힯]/g) || []).length;
+  const han = (s.match(/[一-鿿]/g) || []).length;
+  const latin = (s.match(/[A-Za-zÀ-ɏḀ-ỿа-яА-Я]/g) || []).length;
   const nonHan = kana + hangul + latin;
   if (nonHan < 6) return false;                     // 极短/几乎没文字,不翻(避免误判符号行)
   if (kana + hangul >= 5 && kana + hangul > han * 0.15) return true;  // 日/韩
@@ -90,6 +95,11 @@ export function looksLikeRefusal(s: string): boolean {
 }
 
 /** 单批文本的多遍翻译:分析(长文)→初翻→评审→精修;任一步失败回退上一稿 */
+/** 多遍管道的提示词脚手架标记。final 输出(draft/revise)里出现这些说明 LLM
+ *  把提示词结构当译文吐回来了(实测:短花体标题输入会触发,输出整段
+ *  【原文】…【初翻】…【评审意见】…回显)。critique 输出合法含这些词,只查 final。 */
+const SCAFFOLD_RE = /【(原文|初翻|评审意见|文章分析|待翻译正文)】/;
+
 export async function translateWithPasses(text: string, opts?: { noStripMarker?: boolean }): Promise<string> {
   // 输入无编号时,输出可能自发带上【1】标记——统一剥掉,防止泄漏进标题/正文
   // noStripMarker=true:跳过全部标记处理(编号输入,由调用方负责解析)
@@ -125,6 +135,10 @@ export async function translateWithPasses(text: string, opts?: { noStripMarker?:
     console.error('[translate] draft pass returned refusal/apology, keep original');
     return text;
   }
+  if (SCAFFOLD_RE.test(draft)) {
+    console.error('[translate] draft pass leaked prompt scaffolding, keep original');
+    return text;
+  }
 
   // 评审(只诊断)
   let critique: string;
@@ -143,6 +157,10 @@ export async function translateWithPasses(text: string, opts?: { noStripMarker?:
       console.error('[translate] revise pass returned refusal/apology, use draft');
       return stripMarker(draft);
     }
+    if (SCAFFOLD_RE.test(revised)) {
+      console.error('[translate] revise pass leaked prompt scaffolding, use draft');
+      return stripMarker(draft);
+    }
     return stripMarker(revised);
   } catch (err) {
     console.error('[translate] revise pass failed, use draft:', err instanceof Error ? err.message : err);
@@ -153,7 +171,11 @@ export async function translateWithPasses(text: string, opts?: { noStripMarker?:
 /** 入口:非中文才翻,分块多遍翻译后按原样拼回 */
 export async function translateMarkdown(text: string): Promise<{ text: string; translated: boolean }> {
   if (!isLlmEnabled() || !isNonChinese(text)) return { text, translated: false };
-  const batches = splitIntoBatches(text);
+  // NFKC 归一化输入再翻:X 花式字体(𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 数学粗体/全角字母)直接喂给
+  // LLM 时,输出常保留花体样式、短标题甚至会触发提示词结构回显(【原文】…泄漏)。
+  // 归一化成普通字符后翻译可靠,译文也是普通字体。原文由 .orig.md 备份保留。
+  const src = text.normalize('NFKC');
+  const batches = splitIntoBatches(src);
   const out: string[] = [];
   let consecutiveFails = 0;
   let anyTranslated = false;
