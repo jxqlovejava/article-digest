@@ -2351,7 +2351,25 @@ async function fetchDirectHtml(url: string): Promise<string> {
   return typeof response.data === 'string' ? response.data : '';
 }
 
-function parseJinaMarkdownPayload(rawText: string, feishu: boolean): {
+/** Feishu page `<title>`/Jina `Title:` often degrades to a generic "Docs" —
+ *  fall back to the article's first h1 instead. */
+function isGenericDocTitle(t: string): boolean {
+  const g = t.replace(/[​‌‍﻿]/g, '').toLowerCase().trim();
+  return (
+    !g ||
+    g === 'docs' ||
+    g === 'feishu docs' ||
+    g === 'lark docs' ||
+    g === 'untitled' ||
+    g === 'untitled document' ||
+    g === '文档' ||
+    g === '未命名' ||
+    g === '飞书文档' ||
+    g === 'lark'
+  );
+}
+
+export function parseJinaMarkdownPayload(rawText: string, feishu: boolean): {
   title: string;
   text: string;
   photos: TweetPhoto[];
@@ -2360,13 +2378,14 @@ function parseJinaMarkdownPayload(rawText: string, feishu: boolean): {
   let title = '';
   const titleMatch = rawText.match(/^Title:\s*(.+)$/m);
   if (titleMatch && titleMatch[1].trim()) title = titleMatch[1].trim();
-  if (!title) {
-    const h1Match = rawText.match(/^#\s+(.+)$/m);
-    if (h1Match) title = h1Match[1].trim();
-  }
   title = title
     .replace(/\s*[-|–—]\s*(Feishu Docs|飞书文档|飞书|Lark Docs)\s*$/i, '')
     .trim();
+  // Generic page title (e.g. "Docs") → use the article's real h1
+  if (isGenericDocTitle(title)) {
+    const h1Match = rawText.match(/^#\s+(.+)$/m);
+    if (h1Match) title = h1Match[1].replace(/[​‌‍﻿]/g, '').trim();
+  }
 
   const timeMatch = rawText.match(/^Published Time:\s*(.+)$/m);
   const publishTime = timeMatch ? timeMatch[1].trim() : '';
@@ -2389,7 +2408,7 @@ function parseJinaMarkdownPayload(rawText: string, feishu: boolean): {
   };
 }
 
-function extractTitleFromHtml(rawHtml: string): string {
+export function extractTitleFromHtml(rawHtml: string): string {
   let title = '';
   const og =
     rawHtml.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
@@ -2399,9 +2418,15 @@ function extractTitleFromHtml(rawHtml: string): string {
     const t = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     if (t) title = t[1].replace(/\s+/g, ' ').trim();
   }
-  return title
+  title = title
     .replace(/\s*[-|–—]\s*(Feishu Docs|飞书文档|飞书|Lark Docs)\s*$/i, '')
     .trim();
+  // Generic page title → the article's real h1
+  if (isGenericDocTitle(title)) {
+    const h1 = rawHtml.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+    if (h1) title = h1[1].replace(/<[^>]+>/g, '').replace(/[​‌‍﻿]/g, '').trim();
+  }
+  return title;
 }
 
 /** Find the string offset just past the `</div>` that balances the `<div` at `divStart`. */
@@ -2422,22 +2447,60 @@ function findBalancedDivEnd(html: string, divStart: number): number {
 }
 
 /**
- * Feishu renders its article content in `<div id="docx">`; the sidebar
- * ("Ask Wiki"), breadcrumb and comment panel are siblings *outside* it.
- * Extracting this region keeps the chrome out of the article.
+ * Feishu has two SSR layouts — old `<div id="docx">` and new
+ * `wiki-ssr-content-box` / `root-render-unit-container` (inside `#docx`
+ * siblings live the sidebar "Ask Wiki", breadcrumb and comment panel, so
+ * taking the balanced content container keeps the chrome out of the article).
+ * Returns the first container that holds substantial content.
  */
 function extractFeishuDocx(rawHtml: string): string {
+  // 1) Old layout: <div id="docx">
   const om = rawHtml.match(/<div\b[^>]*\bid=["']docx["'][^>]*>/i);
-  if (!om || om.index === undefined) return '';
-  const end = findBalancedDivEnd(rawHtml, om.index);
-  if (end === -1) return '';
-  const gt = rawHtml.indexOf('>', om.index);
-  return rawHtml.slice(gt + 1, end - '</div>'.length);
+  if (om && om.index !== undefined) {
+    const end = findBalancedDivEnd(rawHtml, om.index);
+    if (end !== -1) {
+      const gt = rawHtml.indexOf('>', om.index);
+      const seg = scrubExtractedRegion(rawHtml.slice(gt + 1, end - '</div>'.length));
+      if (seg.length > 200) return seg;
+    }
+  }
+  // 2) New SSR layout: wiki-ssr-content-box / root-render-unit-container.
+  //    Multiple occurrences exist (CSS shells, empty units); pick the one
+  //    that actually holds docx blocks.
+  for (const attr of ['wiki-ssr-content-box', 'root-render-unit-container']) {
+    let found: string | null = null;
+    const re = new RegExp(attr, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(rawHtml)) !== null) {
+      const divStart = rawHtml.lastIndexOf('<div', m.index);
+      if (divStart === -1 || divStart < (found ? 0 : -1)) continue;
+      const end = findBalancedDivEnd(rawHtml, divStart);
+      if (end === -1) continue;
+      const gt = rawHtml.indexOf('>', divStart);
+      const seg = rawHtml.slice(gt + 1, end - '</div>'.length);
+      if (seg.length > 200 && seg.includes('docx-')) {
+        found = scrubExtractedRegion(seg);
+        break;
+      }
+    }
+    if (found) return found;
+  }
+  return '';
+}
+
+/** Strip scripts/styles from an extracted content region (defense in depth —
+ *  htmlToMarkdown would also strip them, but keeping the region clean helps
+ *  scoring and debugging). */
+function scrubExtractedRegion(seg: string): string {
+  return seg
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
 }
 
 /** Prefer main content regions; fall back to body. */
 export function extractBodyHtml(rawHtml: string): string {
-  // Feishu first: `#docx` holds the real content (chrome lives outside it).
+  // Feishu first: content container holds the real article (chrome lives outside it).
   const feishuDocx = extractFeishuDocx(rawHtml);
   if (feishuDocx && feishuDocx.length > 200) return feishuDocx;
 

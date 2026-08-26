@@ -78,7 +78,12 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 
 ### 飞书文档抓取（Feishu/Lark，webpage 源）
 
-- **内容区**: `#docx` 平衡 div（`extractBodyHtml` 优先取它）——sidebar("Ask Wiki")/breadcrumb/评论区在它外面，自然排除；直接 HTML 是登录壳(空 title)，内容只能靠 Jina HTML
+- **两种 SSR 布局**: 旧 `<div id="docx">` + 新 `wiki-ssr-content-box`/`root-render-unit-container`（`extractFeishuDocx` 都取平衡 div，strip script/style）。新布局内容在第二个 content-box（第一个是 183B CSS 壳）；`root-render-unit-container` 更干净但可能漏图，用 content-box
+- **泛化标题**: Feishu `<title>`/Jina `Title:` 常退化成 "Docs" → `isGenericDocTitle` 命中后回退到正文首个 h1（jina-md 和 HTML 两个路径都处理）
+- **签名图**: `internal-api-drive-stream.feishu.cn/...stream/download/` 是 auth 签名 URL（401），`isUsableImageUrl` 直接拒绝（否则破图）
+- **ID 碰撞**: `generateWebPageId` 以前截断 base64 到 24 字符——同空间飞书 URL 前缀相同 → 新文档覆盖旧文档。已改完整 base64（唯一）；`saveTweetInternal` 按 `tweetUrl` 复用已有 fileName（重存更新同篇、迁移旧截断 id）
+- **截断 URL 双检**: Jina 把飞书原文链接显示文本截断成 `.../status/20921...` → auto-archive（renderer.ts）和 hide-referenced 链接替换（renderer.ts）都加 `after 是 .…\w- 则跳过` 防护，否则假短 id + 真长 id 都被检测 → 存两个隐藏子文章而非内联合并；URL 已是 markdown 链接目标（前面是 `(`）时不再包裹 `[@user/status/id](url)`，避免 href 双重包裹
+- **内容区**: sidebar("Ask Wiki")/breadcrumb/评论区在内容容器外，自然排除；直接 HTML 是登录壳(空 title)，内容只能靠 Jina HTML
 - **破图根因**: `parseHtmlPayload` 的 `src=` harvest regex 会把 `<script src>` 遥测 JS（`lf3-short.ibytedapm.com/...browser.cn.js`）当图片。**修法**: harvest 前 strip `script/style/link/iframe` + `isUsableImageUrl` 拒绝 `.js/.css/.woff2/.map` 等 + `pushPhoto` decode `&amp;`。`preprocessHtmlForMarkdown` 本身已 strip script，但 harvest regex 扫的是原始 rawHtml
 - **代码块**: Feishu 是 `<div class="block docx-code-block">` + `code-line-wrapper`（无 `<pre><code>`）。`transformFeishuCodeBlocks` 在 `preprocessHtmlForMarkdown` 里把它转成 `<pre><code class="hljs language-xxx">`（语言取 header 按钮 label，映射 `FEISHU_LANG_MAP`；未知/含中文 → plaintext 保守不高亮）。否则 "代码块/Plain Text Copy" 文案泄漏 + `#` 注释被 marked 渲染成 `<h1>`
 - **列表**: `order orderUnedit`(数字) 与 `list-content`(内容) 是兄弟 div → turndown 输出孤立 "1."。`transformFeishuLists` 重建成 `<ol>/<ul><li>`

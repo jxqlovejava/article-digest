@@ -37,6 +37,11 @@ export function isUsableImageUrl(imgUrl: string): boolean {
   if (ext && /^(js|mjs|cjs|css|map|json|xml|woff|woff2|ttf|otf|eot|html?|txt|wasm)$/i.test(ext[1])) {
     return false;
   }
+  // Feishu drive-stream API images are auth-gated (401 without session) —
+  // they can never be archived, so drop them instead of leaving broken imgs.
+  if (/internal-api-drive-stream\.feishu\.cn|\/space\/api\/box\/stream\/download\//i.test(u)) {
+    return false;
+  }
   return true;
 }
 
@@ -402,6 +407,8 @@ export function cleanWebpageMarkdown(
       /^\s*[-*]\s+\[[^\]]+\]\(#[A-Za-z0-9_-]{6,}\)\s*$/gm,
       // Empty heading left by the Feishu title block (`#` on its own line)
       /^#{1,6}\s*$/gm,
+      // Feishu editor-meta chip: anonymous "user 6116user 6116" placeholder
+      /^user\s*\d+(?:\s*user\s*\d+)*\s*$/gim,
     ];
     for (const re of feishuNoise) t = t.replace(re, '');
 

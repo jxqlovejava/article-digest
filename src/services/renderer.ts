@@ -185,7 +185,14 @@ function convertMarkdownToHtml(text: string): string {
 
   processed = processed.replace(
     /https?:\/\/(?:www\.)?(?:x\.com|twitter\.com)\/([A-Za-z0-9_]+)\/status\/(\d+)/g,
-    (match, username: string, tweetId: string) => {
+    (match, username: string, tweetId: string, offset: number, fullText: string) => {
+      // Skip truncated URLs (Jina/Feishu 原文链接 display text `.../status/20921...`
+      // with an ellipsis) — the fake short id must not map to a local article.
+      const after = fullText.slice(offset + match.length, offset + match.length + 3);
+      if (/^[.…\w-]/.test(after)) return match;
+      // Already the target of a markdown link `[...](URL)` → don't re-wrap it,
+      // that would nest `[@u/status/id](url)` inside the link and mangle the href.
+      if (offset > 0 && fullText[offset - 1] === '(') return match;
       const key = `${username}/status/${tweetId}`;
       const fileName = fileNameByUrl.get(key);
       if (fileName) {
@@ -3157,6 +3164,12 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     const embeddedUrls = new Set<string>();
     let m;
     while ((m = tweetUrlPattern.exec(tweet.text)) !== null) {
+      // Skip truncated URLs (Jina/Feishu often render the display text of a
+      // 原文链接 as `.../status/20921...` with an ellipsis). Otherwise the fake
+      // short id and the real full id are both detected → size=2 → two hidden
+      // sub-articles get saved instead of one inline merge.
+      const after = tweet.text.slice(m.index + m[0].length, m.index + m[0].length + 3);
+      if (/^[.…\w-]/.test(after)) continue;
       embeddedUrls.add(m[0]);
     }
     // Skip the tweet's own URL
@@ -3201,7 +3214,22 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     }
   }
 
-  const fileNameBase = sanitizeFileName(tweet.author.screen_name) + '_' + tweet.id;
+  const baseName = sanitizeFileName(tweet.author.screen_name);
+  let fileNameBase = baseName + '_' + tweet.id;
+  // Same-URL re-save → reuse the existing article's id/base so we update it in
+  // place (no duplicate). Also migrates older truncated-id web pages: after
+  // generateWebPageId switched to full base64, an existing short-id file for
+  // this URL must be overwritten, not shadowed by a new long-id file.
+  if (tweet.url) {
+    const existingByUrl = loadMeta().find(m => m.tweetUrl === tweet.url);
+    if (existingByUrl && existingByUrl.fileName) {
+      const existingBase = existingByUrl.fileName.replace(/\.html$/, '');
+      if (existingBase && existingBase.startsWith(baseName + '_')) {
+        fileNameBase = existingBase;
+        tweet.id = existingBase.slice((baseName + '_').length);
+      }
+    }
+  }
   const htmlFileName = fileNameBase + '.html';
   const htmlPath = path.join(ARTICLES_DIR, htmlFileName);
 

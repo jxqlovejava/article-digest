@@ -117,6 +117,19 @@ describe('image URL hardening (Feishu telemetry scripts)', () => {
     assert.equal(isUsableImageUrl('https://x.com/photo?w=400'), true);
   });
 
+  it('rejects auth-gated Feishu drive-stream images (401)', () => {
+    assert.equal(
+      isUsableImageUrl(
+        'https://internal-api-drive-stream.feishu.cn/space/api/box/stream/download/v2/cover/SLQXbUV3zo19u1xu0bXcyYiTnze/?fallback_source=1&height=1280&mount_point=docx_image'
+      ),
+      false
+    );
+    assert.equal(
+      isUsableImageUrl('https://s3-imfile.feishucdn.com/static-resource/v1/d8853c01-f8e5-44ce.png'),
+      true
+    );
+  });
+
   it('pushPhoto decodes &amp; and skips script-style urls', () => {
     const photos: { url: string; width: number; height: number }[] = [];
     const m = pushPhoto(photos, 'https://lf3-short.ibytedapm.com/slardar/browser.cn.js?bid=a&amp;globalName=b');

@@ -1,7 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 
-const { expandQuoteOrRetweet, parseJinaAiContent, extractBodyHtml } = require('./fetcher') as typeof import('./fetcher');
+const {
+  expandQuoteOrRetweet,
+  parseJinaAiContent,
+  extractBodyHtml,
+  parseJinaMarkdownPayload,
+  extractTitleFromHtml,
+} = require('./fetcher') as typeof import('./fetcher');
+const { generateWebPageId } = require('../utils/url') as typeof import('../utils/url');
 
 // 复刻 FxTwitter 对「引用推文 + X Article」的返回形状：
 // 外层推文 text 短、自身无 article；被引用推文 text 是预览（>30 字）、
@@ -130,5 +137,53 @@ describe('extractBodyHtml — Feishu #docx 区域', () => {
     assert.ok(!body.includes('Ask Wiki'));
     assert.ok(!body.includes('WaytoAGI'));
     assert.ok(!body.includes('Comments'));
+  });
+
+  it('新 SSR 布局取 wiki-ssr-content-box / root-render-unit-container', () => {
+    const html = `<body>
+  <div class="wiki-ssr-content-box">empty shell</div>
+  <div class="wiki-ssr-content-box">
+    <div class="root-render-unit-container">
+      <div class="block docx-text-block">这是新的 SSR 布局正文，需要足够长以便越过 200 字符的内容守卫，并确认提取到真实的 docx 内容块而不是空壳。</div>
+      <div class="block docx-code-block">code block</div>
+    </div>
+    <script>var catalogRecordInfo = {};</script>
+  </div>
+</body>`;
+    const body = extractBodyHtml(html);
+    assert.match(body, /这是新的 SSR 布局正文/);
+    assert.match(body, /docx-code-block/);
+    assert.ok(!body.includes('catalogRecordInfo'));
+  });
+});
+
+describe('飞书泛化标题回退', () => {
+  it('jina-md Title: Docs → 回退到正文 h1', () => {
+    const raw = `Title: Docs
+
+URL Source: https://waytoagi.feishu.cn/wiki/xxx
+
+Markdown Content:
+# AI 做海报、HTML构图手册：16 种控制焦点与动势的海报构图
+
+正文内容。
+`;
+    const r = parseJinaMarkdownPayload(raw, true);
+    assert.match(r.title, /AI 做海报、HTML构图手册/);
+  });
+
+  it('HTML og:title 为 Docs → 回退到正文 h1', () => {
+    const html = `<html><head><title>Docs</title><meta property="og:title" content="Docs"></head>
+<body><div id="docx"><h1>真正的文章标题</h1><p>内容</p></div></body></html>`;
+    assert.match(extractTitleFromHtml(html), /真正的文章标题/);
+  });
+});
+
+describe('generateWebPageId — 同空间飞书 URL 不碰撞', () => {
+  it('不同 wiki 文档生成不同 id（不再 24 字符截断）', () => {
+    const a = generateWebPageId('https://waytoagi.feishu.cn/wiki/MXIzwnvSaipysMkxX79crgfen3q');
+    const b = generateWebPageId('https://waytoagi.feishu.cn/wiki/U6C3wpb9OiwXn9kngvkcwluGnSb');
+    assert.notEqual(a, b);
+    assert.equal(generateWebPageId('https://waytoagi.feishu.cn/wiki/MXIzwnvSaipysMkxX79crgfen3q'), a);
   });
 });
