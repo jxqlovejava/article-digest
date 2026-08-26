@@ -47,6 +47,7 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **新文章**: `saveTweet` 渲染前 `translateMarkdown()`，原文备份 `data/articles/<base>.orig.md`
 - **存量**: `docker exec <app容器> npm run translate:foreign`（HTML block 层翻译，`.bak-trans` 备份，meta/FTS 同步，可断点重跑，3 并发）
 - **陷阱**: 输入无编号时 LLM 会自发给输出加【1】标记——`stripMarker` 统一剥除，改动翻译输出格式时注意回归
+- **译文 markdown 残留**: LLM 对 HTML 块级翻译输出会自发加 `**关键词**` 加粗/花体 Unicode（𝗴𝗶𝘁𝗵𝘂𝗯 数学粗体），回填 HTML 文本节点后字面星号、花体原样显示（单篇最多 28 处）。修法: renderer.ts / translate-foreign-articles.ts 两块回填路径在 `enc()/encodeEntities` 后先 `markdownInlineToHtml`（`**`→`<strong>`、`~~`→`<del>`；单 `*` 斜体/glob `**/` 不碰，两侧紧邻 `/` 或 `\` 的成对星号跳过）+ `normalizeStylizedText`（数学花体/全角字母数字→NFKC ASCII，全角标点保留）；`joinSegs`/`segs.map` 原样拼回 `seg.trans` 不二次转义。标题侧 `normalizeTitle` 剥 `**` 对。prompt 侧 draft.md 加"原文没有的标记不得新增"。存量修复 `scripts/repair-markdown-residue.ts`（容器内 `node -r ts-node/register/transpile-only`，幂等，`.bak-mdres` 备份，只动含 CJK 的文本节点防误伤教程类字面 `**`）；跑完需容器内调一次 `rebuildIndex()` 让剥 `**` 的标题进索引页。**坑**: 注释文本别写 `**/~~` 这类序列——`*/` 会提前终止块注释导致 tsc 解析错误
 - **部署**: `prompts/` 目录必须随 `src/ scripts/ public/` 一起 scp（Dockerfile 已 COPY）
 
 ### X 书签/点赞同步（每 5 分钟轮询）
