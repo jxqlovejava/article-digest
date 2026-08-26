@@ -17,7 +17,7 @@ export interface PhotoSink {
 
 /** UI chrome / non-content image URLs we never archive. */
 export function isChromeImageUrl(imgUrl: string): boolean {
-  return /feishu-static|marketplaceicon|dashboard_dm|shortcut_|appicon|favicon|logo[_-]?light|logo[_-]?dark|empty[_-]?state|placeholder|avatar[_-]?default|loading[_-]?icon|\/static\/svg\//i.test(
+  return /feishu-static|marketplaceicon|dashboard_dm|shortcut_|appicon|favicon|logo[_-]?light|logo[_-]?dark|empty[_-]?state|placeholder|avatar[_-]?default|loading[_-]?icon|\/static\/svg\/|s3-imfile\.feishucdn\.com\/static-resource\/|cut_type=default-face|feishucdn\.com\/static-resource\//i.test(
     imgUrl
   );
 }

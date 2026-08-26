@@ -117,8 +117,11 @@ function formatDate(timestamp: number): string {
   });
 }
 
-function escapeHtml(text: string): string {
-  return text
+function escapeHtml(text: unknown): string {
+  // Coerce non-strings (fxTwitter 偶尔把 thumbnail_url 返回成对象等) — 绝不因
+  // escapeHtml 收到非字符串而崩掉整篇渲染。
+  const s = text == null ? '' : typeof text === 'string' ? text : String(text);
+  return s
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -246,7 +249,11 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
     referencedVideoIndices.add(i);
     const src = localVideoPaths[i] || allVideoUrls[i] || '';
     if (src) {
-      const poster = tweet.media?.videos?.[i]?.thumbnail_url || '';
+      const th = tweet.media?.videos?.[i]?.thumbnail_url as unknown;
+      const poster =
+        (typeof th === 'string' ? th : th && typeof th === 'object'
+          ? (th as { original_img_url?: unknown }).original_img_url || ''
+          : '') || '';
       const posterAttr = poster ? ` poster="${escapeHtml(poster)}"` : '';
       // 微信视频下载失败(localVideoPaths 仍是远程 mpvideo URL, 签名过期即死链)→ 回退封面跳转盒
       if (localVideoPaths[i] === allVideoUrls[i] && /mpvideo\.qpic\.cn/i.test(src)) {
@@ -3028,15 +3035,21 @@ async function downloadOnce(url: string, destPath: string, referer?: string): Pr
 
   return new Promise((resolve, reject) => {
     const file = fs.createWriteStream(destPath, { flags: append ? 'a' : 'w' });
-    // 长视频可能下几十分钟:超时按"无数据活动"判定(60s 无 chunk 才放弃),不按总时长
+    // 长视频可能下几十分钟:超时按"无数据活动"判定(60s 无 chunk 才放弃),不按总时长。
+    // 再加一个总时长硬上限:涓流(每 50s 来一个 chunk)会让无活动超时永不触发,
+    // 下载能挂几小时——超时后外层用 Range 续传下一轮接着下。
     const STALL_MS = 60_000;
+    const TOTAL_MS = 5 * 60_000;
     const cleanup = (err: Error) => {
       clearTimeout(timer);
+      clearTimeout(totalTimer);
       file.destroy();
       reject(err); // 半成品保留,由外层决定是否续传/删除
     };
     const onStall = () => cleanup(new Error('Download stalled (60s no data)'));
+    const onTotal = () => cleanup(new Error('Download exceeded 5min total'));
     let timer = setTimeout(onStall, STALL_MS);
+    const totalTimer = setTimeout(onTotal, TOTAL_MS);
     response.data.on('data', () => {
       clearTimeout(timer);
       timer = setTimeout(onStall, STALL_MS);

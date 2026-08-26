@@ -704,6 +704,24 @@ export interface TweetVideo {
   height: number;
 }
 
+/**
+ * FxTwitter sometimes returns a video thumbnail as an *object*
+ * ({ original_img_url, original_img_height, ... }) instead of a plain string.
+ * Extract a usable poster URL from either shape.
+ */
+export function toThumbnailUrl(th: unknown): string {
+  if (typeof th === 'string') return th;
+  if (th && typeof th === 'object') {
+    const o = th as { original_img_url?: unknown; url?: unknown };
+    return typeof o.original_img_url === 'string'
+      ? o.original_img_url
+      : typeof o.url === 'string'
+        ? o.url
+        : '';
+  }
+  return '';
+}
+
 export interface TweetMedia {
   photos?: TweetPhoto[];
   videos?: TweetVideo[];
@@ -1158,7 +1176,7 @@ function parseArticleContent(article: any): { title: string; text: string; photo
           : variants[0];
         videos.push({
           url: bestVariant?.url || '',
-          thumbnail_url: mi.preview_image || mi.original_img_url || '',
+          thumbnail_url: toThumbnailUrl(mi.preview_image || mi.original_img_url),
           width: mi.original_img_width || 0,
           height: mi.original_img_height || 0,
         });
@@ -1420,7 +1438,7 @@ function extractReplyMedia(legacy: any): { photos: TweetPhoto[]; videos: TweetVi
       if (best?.url) {
         videos.push({
           url: best.url,
-          thumbnail_url: m.media_url_https || '',
+          thumbnail_url: toThumbnailUrl(m.media_url_https),
           width: m.original_info?.width || 0,
           height: m.original_info?.height || 0,
         });

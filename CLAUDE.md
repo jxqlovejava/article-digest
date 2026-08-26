@@ -42,6 +42,13 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **陷阱**: 输入无编号时 LLM 会自发给输出加【1】标记——`stripMarker` 统一剥除，改动翻译输出格式时注意回归
 - **部署**: `prompts/` 目录必须随 `src/ scripts/ public/` 一起 scp（Dockerfile 已 COPY）
 
+### X 书签/点赞同步（每 5 分钟轮询）
+
+- **同步逻辑**: server.ts `syncLoop`，`fetchBookmarks(100,10)` + `fetchLikes(10)` 合并去重，跳过已知/blocked，逐条 `fetchTweet`+`saveTweet`
+- **卡死根因**: 单条推文保存卡住（大视频经代理慢速涓流，60s 无数据超时被持续重置但不完成）→ `syncing` 永远 true → **之后所有同步全漏**。修法: 每条 `withTimeout(fetchTweet,60s)+withTimeout(saveTweet,120s)`，超时只跳过该条;`downloadOnce` 加 5min 总时长硬上限(涓流也顶不住,外层 Range 续传下一轮接着下)
+- **thumbnail_url 是对象**: fxTwitter 偶尔把视频封面返回成 `{original_img_url,...}` 对象 → `escapeHtml` 收到对象崩 `text.replace is not a function`(整篇保存失败)。修法: fetcher `toThumbnailUrl()` 兼容字符串/对象 + renderer `escapeHtml` 防御性 String() 强转
+- **验证**: 缺漏书签修复后自动归档(每次 5min 轮询重试,超时跳过不阻塞)
+
 ### 作者评论区内容合并（正文未完结 → 合并作者自回帖）
 
 - **触发**: 主推文正文「明显未完结」(引子/预告/列 N 条只写部分)时,自动抓作者在评论区的自回帖并入正文,合成一篇
@@ -81,6 +88,7 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **两种 SSR 布局**: 旧 `<div id="docx">` + 新 `wiki-ssr-content-box`/`root-render-unit-container`（`extractFeishuDocx` 都取平衡 div，strip script/style）。新布局内容在第二个 content-box（第一个是 183B CSS 壳）；`root-render-unit-container` 更干净但可能漏图，用 content-box
 - **泛化标题**: Feishu `<title>`/Jina `Title:` 常退化成 "Docs" → `isGenericDocTitle` 命中后回退到正文首个 h1（jina-md 和 HTML 两个路径都处理）
 - **签名图**: `internal-api-drive-stream.feishu.cn/...stream/download/` 是 auth 签名 URL（401），`isUsableImageUrl` 直接拒绝（否则破图）
+- **空头像**: `s3-imfile.feishucdn.com/static-resource/` + `cut_type=default-face` 是飞书 UI 占位/头像（640×640 全透明 PNG，配 `user 6116` 编辑者信息），`isChromeImageUrl` 拒绝——否则文章开头出现大空图
 - **ID 碰撞**: `generateWebPageId` 以前截断 base64 到 24 字符——同空间飞书 URL 前缀相同 → 新文档覆盖旧文档。已改完整 base64（唯一）；`saveTweetInternal` 按 `tweetUrl` 复用已有 fileName（重存更新同篇、迁移旧截断 id）
 - **截断 URL 双检**: Jina 把飞书原文链接显示文本截断成 `.../status/20921...` → auto-archive（renderer.ts）和 hide-referenced 链接替换（renderer.ts）都加 `after 是 .…\w- 则跳过` 防护，否则假短 id + 真长 id 都被检测 → 存两个隐藏子文章而非内联合并；URL 已是 markdown 链接目标（前面是 `(`）时不再包裹 `[@user/status/id](url)`，避免 href 双重包裹
 - **内容区**: sidebar("Ask Wiki")/breadcrumb/评论区在内容容器外，自然排除；直接 HTML 是登录壳(空 title)，内容只能靠 Jina HTML

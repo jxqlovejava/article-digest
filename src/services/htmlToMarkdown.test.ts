@@ -125,8 +125,21 @@ describe('image URL hardening (Feishu telemetry scripts)', () => {
       false
     );
     assert.equal(
-      isUsableImageUrl('https://s3-imfile.feishucdn.com/static-resource/v1/d8853c01-f8e5-44ce.png'),
+      isUsableImageUrl('https://s3-imfile.feishucdn.com/real/media/photo.jpg'),
       true
+    );
+  });
+
+  it('rejects Feishu static-resource placeholders / default-face avatars (文章开头空头像)', () => {
+    assert.equal(
+      isUsableImageUrl(
+        'https://s3-imfile.feishucdn.com/static-resource/v1/d8853c01-f8e5-44ce-b17c-1c748cb277de~?image_size=72x72&cut_type=default-face'
+      ),
+      false
+    );
+    assert.equal(
+      isUsableImageUrl('https://s3-imfile.feishucdn.com/static-resource/v1/real-cover.jpg'),
+      false
     );
   });
 

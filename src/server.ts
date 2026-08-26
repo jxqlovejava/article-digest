@@ -288,6 +288,21 @@ export function createServer(): express.Express {
   // Background: poll X bookmarks every 5 minutes
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let syncing = false;
+
+  /** 竞速超时:某条推文的抓取/保存卡住(如大视频经代理慢速涓流)时跳过它,
+   *  不让单条坏推文永久卡死整个同步批次(syncing 永远 true → 之后全漏)。 */
+  async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, rej) => {
+      timer = setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    });
+    try {
+      return await Promise.race([p, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function syncLoop() {
     if (syncing) return;
     syncing = true;
@@ -308,14 +323,17 @@ export function createServer(): express.Express {
         if (!parsed) continue;
         try {
           if (!isTweetChanged(parsed.tweetId, { id: parsed.tweetId, text: '' } as any)) continue;
-          const tweet = await fetchTweet(parsed);
-          const fileName = await saveTweet(tweet);
+          const tweet = await withTimeout(fetchTweet(parsed), 60_000, `fetch ${url}`);
+          await withTimeout(saveTweet(tweet), 120_000, `save ${url}`);
           // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
           console.log(`[sync] Auto-archived: ${url}`);
           knownUrls.add(url);
-        } catch { /* skip failed individual archives */ }
+        } catch (err) {
+          // 单条失败/超时只跳过该条,不阻塞批次
+          console.warn(`[sync] Skipped ${url}: ${err instanceof Error ? err.message : err}`);
+        }
       }
-    } catch { /* skip transient errors */ }
+    } catch (err) { /* skip transient errors */ console.warn(`[sync] batch error: ${err instanceof Error ? err.message : err}`); }
     syncing = false;
   }
 

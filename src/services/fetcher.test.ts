@@ -7,6 +7,7 @@ const {
   extractBodyHtml,
   parseJinaMarkdownPayload,
   extractTitleFromHtml,
+  toThumbnailUrl,
 } = require('./fetcher') as typeof import('./fetcher');
 const { generateWebPageId } = require('../utils/url') as typeof import('../utils/url');
 
@@ -185,5 +186,22 @@ describe('generateWebPageId — 同空间飞书 URL 不碰撞', () => {
     const b = generateWebPageId('https://waytoagi.feishu.cn/wiki/U6C3wpb9OiwXn9kngvkcwluGnSb');
     assert.notEqual(a, b);
     assert.equal(generateWebPageId('https://waytoagi.feishu.cn/wiki/MXIzwnvSaipysMkxX79crgfen3q'), a);
+  });
+});
+
+describe('toThumbnailUrl — fxTwitter 视频封面可能是对象', () => {
+  it('字符串原样返回', () => {
+    assert.equal(toThumbnailUrl('https://pbs.twimg.com/thumb.jpg'), 'https://pbs.twimg.com/thumb.jpg');
+  });
+  it('对象取 original_img_url（历史 bug: escapeHtml 收到对象崩溃）', () => {
+    const obj = {
+      original_img_url: 'https://pbs.twimg.com/amplify_video_thumb/123.jpg',
+      original_img_height: 1080,
+    };
+    assert.equal(toThumbnailUrl(obj), 'https://pbs.twimg.com/amplify_video_thumb/123.jpg');
+  });
+  it('非字符串/对象返回空', () => {
+    assert.equal(toThumbnailUrl(undefined), '');
+    assert.equal(toThumbnailUrl(123 as unknown), '');
   });
 });
