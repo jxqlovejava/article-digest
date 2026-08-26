@@ -30,17 +30,209 @@ export function isUsableImageUrl(imgUrl: string): boolean {
   if (u.startsWith('blob:')) return false;
   if (u === 'about:blank') return false;
   if (isChromeImageUrl(u)) return false;
+  // Reject non-image assets (JS/CSS/fonts/data files) that a loose `src=`
+  // harvest can pick up from <script>/<link> tags (Feishu page telemetry etc.).
+  const path = u.replace(/^[a-z]+:\/\/[^/]+/i, '').split(/[?#]/)[0];
+  const ext = path.match(/\.([a-z0-9]{1,5})$/i);
+  if (ext && /^(js|mjs|cjs|css|map|json|xml|woff|woff2|ttf|otf|eot|html?|txt|wasm)$/i.test(ext[1])) {
+    return false;
+  }
   return true;
+}
+
+/** Decode HTML entities in harvested URLs (Feishu src often carries &amp;). */
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;/g, "'")
+    .replace(/&#x27;/gi, "'");
 }
 
 export function pushPhoto(photos: PhotoSink[], imgUrl: string): string {
   let cleaned = imgUrl.trim().replace(/^<|>$/g, '');
   if (cleaned.startsWith('//')) cleaned = 'https:' + cleaned;
+  cleaned = decodeHtmlEntities(cleaned);
   if (!isUsableImageUrl(cleaned)) return '';
   const existing = photos.findIndex(p => p.url === cleaned);
   if (existing >= 0) return `[IMG:${existing}]`;
   photos.push({ url: cleaned, width: 0, height: 0 });
   return `[IMG:${photos.length - 1}]`;
+}
+
+/** Find the string offset just past the `</div>` that balances the `<div` at `divStart`. */
+function findBalancedDivEnd(html: string, divStart: number): number {
+  let depth = 0;
+  const tagRe = /<\/?(div)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+  tagRe.lastIndex = divStart;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(html)) !== null) {
+    if (m[0].startsWith('</')) {
+      depth--;
+      if (depth === 0) return tagRe.lastIndex;
+    } else if (!/\/>$/.test(m[0])) {
+      depth++;
+    }
+  }
+  return -1;
+}
+
+const FEISHU_LANG_MAP: Record<string, string> = {
+  'plain text': 'plaintext',
+  text: 'plaintext',
+  python: 'python',
+  javascript: 'javascript',
+  typescript: 'typescript',
+  json: 'json',
+  bash: 'bash',
+  shell: 'bash',
+  sql: 'sql',
+  java: 'java',
+  go: 'go',
+  golang: 'go',
+  c: 'c',
+  'c++': 'cpp',
+  css: 'css',
+  html: 'xml',
+  xml: 'xml',
+  markdown: 'markdown',
+  yaml: 'yaml',
+  rust: 'rust',
+  ruby: 'ruby',
+  php: 'php',
+  'c#': 'csharp',
+  kotlin: 'kotlin',
+  swift: 'swift',
+  scala: 'scala',
+  r: 'r',
+  dart: 'dart',
+  less: 'less',
+  scss: 'scss',
+  nginx: 'nginx',
+  dockerfile: 'dockerfile',
+  makefile: 'makefile',
+  powershell: 'powershell',
+  diff: 'diff',
+};
+
+/** Feishu code blocks are `<div class="block docx-code-block">` with one
+ *  `code-line-wrapper` div per line (no `<pre><code>`), plus a header that
+ *  leaks "Code block"/"Plain Text Copy" labels. Rewrite to `<pre><code>`
+ *  so turndown emits fenced code and the renderer can highlight it. */
+function feishuCodeBlockToPre(block: string): string {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const langRaw =
+    (block.match(/code-block-header-btn[^>]*>\s*<span[^>]*>([^<]{1,30})<\/span>/) ||
+      [])[1] || '';
+  const lines: string[] = [];
+  const lr = /data-line-num="\d+"[^>]*>([\s\S]*?)<\/div>/g;
+  let lm: RegExpExecArray | null;
+  while ((lm = lr.exec(block)) !== null) {
+    lines.push(
+      lm[1]
+        .replace(/<[^>]+>/g, '')
+        .replace(/​|‌|‍|﻿/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+    );
+  }
+  const code = lines.join('\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  // Trust the Feishu language label; unknown/ambiguous → plaintext to avoid
+  // highlightAuto mis-detecting prose/Chinese comments as a random language.
+  const raw = langRaw.trim().toLowerCase();
+  let lang = '';
+  if (!raw || raw === 'plain text' || raw === 'text') lang = 'plaintext';
+  else if (FEISHU_LANG_MAP[raw]) lang = FEISHU_LANG_MAP[raw];
+  else lang = 'plaintext'; // unknown label → plaintext (avoid highlightAuto mis-detection)
+  const codeHtml = esc(code);
+  return `<pre><code class="hljs language-${lang}">${codeHtml}</code></pre>`;
+}
+
+function transformFeishuCodeBlocks(html: string): string {
+  if (!html.includes('docx-code-block')) return html;
+  const out: string[] = [];
+  let idx = 0;
+  const marker = 'class="block docx-code-block"';
+  while (true) {
+    const mk = html.indexOf(marker, idx);
+    if (mk === -1) {
+      out.push(html.slice(idx));
+      break;
+    }
+    const divStart = html.lastIndexOf('<div', mk);
+    if (divStart < idx) {
+      out.push(html.slice(idx));
+      break;
+    }
+    out.push(html.slice(idx, divStart));
+    const end = findBalancedDivEnd(html, divStart);
+    if (end === -1) {
+      out.push(html.slice(divStart));
+      break;
+    }
+    out.push(feishuCodeBlockToPre(html.slice(divStart, end)));
+    idx = end;
+  }
+  return out.join('');
+}
+
+/** Feishu ordered/bullet lists split the number (`order orderUnedit`) from the
+ *  content (`list-content`) into sibling divs, so turndown emits bare "1." then
+ *  a paragraph. Rebuild proper `<ol>/<ul><li>` runs. */
+function extractListContent(block: string): string {
+  const mk = block.indexOf('class="list-content"');
+  if (mk === -1) return block;
+  const divStart = block.lastIndexOf('<div', mk);
+  const end = findBalancedDivEnd(block, divStart);
+  if (end === -1) return block;
+  const gt = block.indexOf('>', divStart);
+  return block.slice(gt + 1, end - '</div>'.length).trim();
+}
+
+function transformFeishuLists(html: string): string {
+  if (!html.includes('docx-ordered-block') && !html.includes('docx-bullet-block')) {
+    return html;
+  }
+  const markers: Array<{ at: number; tag: 'ol' | 'ul' }> = [];
+  const re = /class="block (docx-ordered-block|docx-bullet-block)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null) {
+    markers.push({ at: m.index, tag: m[1].startsWith('docx-ordered') ? 'ol' : 'ul' });
+  }
+  markers.sort((a, b) => a.at - b.at);
+  const parts: string[] = [];
+  let idx = 0;
+  let currentTag: 'ol' | 'ul' | null = null;
+  let run: string[] = [];
+  const flush = () => {
+    if (run.length && currentTag) parts.push(`<${currentTag}>${run.join('')}</${currentTag}>`);
+    run = [];
+    currentTag = null;
+  };
+  for (const mk of markers) {
+    const divStart = html.lastIndexOf('<div', mk.at);
+    if (divStart < idx) continue;
+    parts.push(html.slice(idx, divStart));
+    const end = findBalancedDivEnd(html, divStart);
+    if (end === -1) {
+      parts.push(html.slice(divStart));
+      idx = html.length;
+      break;
+    }
+    const block = html.slice(divStart, end);
+    if (currentTag !== mk.tag) flush();
+    currentTag = mk.tag;
+    run.push(`<li>${extractListContent(block)}</li>`);
+    idx = end;
+  }
+  flush();
+  parts.push(html.slice(idx));
+  return parts.join('');
 }
 
 /**
@@ -53,6 +245,9 @@ export function preprocessHtmlForMarkdown(html: string): string {
   h = h.replace(/<style[\s\S]*?<\/style>/gi, '');
   h = h.replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
   h = h.replace(/<!--[\s\S]*?-->/g, '');
+  // Feishu docx blocks → standard HTML before turndown (code, lists)
+  h = transformFeishuCodeBlocks(h);
+  h = transformFeishuLists(h);
 
   // style bold/italic → semantic tags (non-greedy inner text only, nested-safe-ish)
   h = h.replace(
@@ -194,6 +389,19 @@ export function cleanWebpageMarkdown(
       /^Loading(\.\.\.|…)?\s*$/gim,
       /^请稍后重试\s*$/gim,
       /^加载失败\s*$/gim,
+      // Feishu comment sidebar chrome (leaks when region extraction misses it)
+      /^Comments\s*$/gim,
+      /^Go to the first comment\s*$/gim,
+      /^Unable to load comment\.?\s*$/gim,
+      /^Please try again\.?\s*$/gim,
+      /^评论\s*$/gim,
+      /^跳转到第一条评论\s*$/gim,
+      /^无法加载评论。?\s*$/gim,
+      /^请重试。?\s*$/gim,
+      // Feishu TOC leaked from #docx: `- [Title](#blockId)` bullets
+      /^\s*[-*]\s+\[[^\]]+\]\(#[A-Za-z0-9_-]{6,}\)\s*$/gm,
+      // Empty heading left by the Feishu title block (`#` on its own line)
+      /^#{1,6}\s*$/gm,
     ];
     for (const re of feishuNoise) t = t.replace(re, '');
 

@@ -2404,8 +2404,43 @@ function extractTitleFromHtml(rawHtml: string): string {
     .trim();
 }
 
+/** Find the string offset just past the `</div>` that balances the `<div` at `divStart`. */
+function findBalancedDivEnd(html: string, divStart: number): number {
+  let depth = 0;
+  const tagRe = /<\/?(div)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi;
+  tagRe.lastIndex = divStart;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(html)) !== null) {
+    if (m[0].startsWith('</')) {
+      depth--;
+      if (depth === 0) return tagRe.lastIndex;
+    } else if (!/\/>$/.test(m[0])) {
+      depth++;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Feishu renders its article content in `<div id="docx">`; the sidebar
+ * ("Ask Wiki"), breadcrumb and comment panel are siblings *outside* it.
+ * Extracting this region keeps the chrome out of the article.
+ */
+function extractFeishuDocx(rawHtml: string): string {
+  const om = rawHtml.match(/<div\b[^>]*\bid=["']docx["'][^>]*>/i);
+  if (!om || om.index === undefined) return '';
+  const end = findBalancedDivEnd(rawHtml, om.index);
+  if (end === -1) return '';
+  const gt = rawHtml.indexOf('>', om.index);
+  return rawHtml.slice(gt + 1, end - '</div>'.length);
+}
+
 /** Prefer main content regions; fall back to body. */
-function extractBodyHtml(rawHtml: string): string {
+export function extractBodyHtml(rawHtml: string): string {
+  // Feishu first: `#docx` holds the real content (chrome lives outside it).
+  const feishuDocx = extractFeishuDocx(rawHtml);
+  if (feishuDocx && feishuDocx.length > 200) return feishuDocx;
+
   const regionRes = [
     /<div[^>]*(?:class|id)=["'][^"']*(?:wiki-content|doc-content|docx-content|article-content|suite-content|page-block|render-unit-wrapper)[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi,
     /<article\b[^>]*>([\s\S]*?)<\/article>/gi,
@@ -2435,10 +2470,17 @@ function parseHtmlPayload(rawHtml: string, feishu: boolean): {
   const bodyHtml = extractBodyHtml(rawHtml);
 
   let text = htmlToMarkdown(bodyHtml, photos as PhotoSink[]);
-  // Harvest remaining img urls from full HTML that region missed
+  // Harvest remaining img urls from full HTML that region missed. Strip
+  // script/style/link first — a loose `src=` scan would otherwise pull in
+  // JS/CSS asset URLs (Feishu page telemetry etc.) as fake images.
+  const harvestHtml = rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<link\b[^>]*>/gi, '')
+    .replace(/<iframe\b[^>]*>/gi, '');
   const imgRe = /(?:data-origin-src|data-src|src)=["'](https?:\/\/[^"']+)["']/gi;
   let im: RegExpExecArray | null;
-  while ((im = imgRe.exec(rawHtml)) !== null) {
+  while ((im = imgRe.exec(harvestHtml)) !== null) {
     pushPhoto(photos, im[1]);
   }
   text = cleanWebpageMarkdown(text, { isFeishu: feishu });
@@ -2643,7 +2685,15 @@ export async function fetchWebPage(url: string): Promise<FetchedTweet> {
 
   // Score all candidates (structure + length − Feishu chrome noise)
   for (const c of candidates) {
-    c.score = contentScore(c.text, c.photos.length);
+    let score = contentScore(c.text, c.photos.length);
+    // Feishu: the HTML path preserves docx structure (code fences, lists) that
+    // Jina's markdown drops to plain paragraphs. Reward code fences so the
+    // cleaner HTML candidate wins over a fence-less jina-md.
+    if (feishu && c.source.includes('html')) {
+      const fences = (c.text.match(/^```/gm) || []).length;
+      score += 200 + fences * 200;
+    }
+    c.score = score;
   }
   candidates.sort((a, b) => (b.score || 0) - (a.score || 0));
   const best = candidates[0];

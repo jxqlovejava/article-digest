@@ -76,6 +76,17 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **中文 prompt 保护**: **微信语言标签常标错**（中文 prompt 被标成 css/其它）。代码含中日韩字符(疑似散文)一律不高亮 → `language-plaintext` 纯文本,避免误染一堆无关 token。`highlightAuto` 也不可靠(python→isbl、bash→stylus),别用它
 - **改提示词/高亮后回归**: 输入含 `<`/`&` 的代码 hljs 会自动转义,注意 `&amp;` 双转义
 
+### 飞书文档抓取（Feishu/Lark，webpage 源）
+
+- **内容区**: `#docx` 平衡 div（`extractBodyHtml` 优先取它）——sidebar("Ask Wiki")/breadcrumb/评论区在它外面，自然排除；直接 HTML 是登录壳(空 title)，内容只能靠 Jina HTML
+- **破图根因**: `parseHtmlPayload` 的 `src=` harvest regex 会把 `<script src>` 遥测 JS（`lf3-short.ibytedapm.com/...browser.cn.js`）当图片。**修法**: harvest 前 strip `script/style/link/iframe` + `isUsableImageUrl` 拒绝 `.js/.css/.woff2/.map` 等 + `pushPhoto` decode `&amp;`。`preprocessHtmlForMarkdown` 本身已 strip script，但 harvest regex 扫的是原始 rawHtml
+- **代码块**: Feishu 是 `<div class="block docx-code-block">` + `code-line-wrapper`（无 `<pre><code>`）。`transformFeishuCodeBlocks` 在 `preprocessHtmlForMarkdown` 里把它转成 `<pre><code class="hljs language-xxx">`（语言取 header 按钮 label，映射 `FEISHU_LANG_MAP`；未知/含中文 → plaintext 保守不高亮）。否则 "代码块/Plain Text Copy" 文案泄漏 + `#` 注释被 marked 渲染成 `<h1>`
+- **列表**: `order orderUnedit`(数字) 与 `list-content`(内容) 是兄弟 div → turndown 输出孤立 "1."。`transformFeishuLists` 重建成 `<ol>/<ul><li>`
+- **chrome 噪音**: `cleanWebpageMarkdown` feishuNoise 增加 Comments/Go to the first comment/无法加载评论/请重试 + Feishu TOC `- [title](#blockId)` + 空 heading `#`；标题净化去 ` - Feishu Docs` 后缀
+- **候选评分**: 修完后 jina-md 常比 turndown-jina-html 分数高但代码块丢围栏 → 对 Feishu 给 HTML 源加分 `200 + 代码围栏数*200`（fetcher.ts fetchWebPage）
+- **存量修复**: `scripts/repair-feishu-articles.ts <url> | --all`（容器内 `node -r ts-node/register/transpile-only`，不能 `npx ts-node`——会 MODULE_NOT_FOUND/类型错误）。重抓→重存，幂等
+- **已知残留**: Feishu 页面真实图片不在 SSR HTML 里（JS 渲染+签名 URL），从 Feishu 抓不到图；文章图片靠正文里的原文链接(嵌入式推文)补
+
 ### 摘要层与递进式 RAG（借鉴 ai-research-os 索引→摘要→原文）
 
 - **摘要层**: 每篇 100-200 字中文摘要存 `meta.json` 的 `summary` 字段。生成时机: 中文文章保存即生成;外文文章等 `translateArticleContent` 完成后 force 重生成(基于中文正文);30 分钟补偿扫描 `scanMissingSummaries(4)` 兜底;存量 `npm run backfill:summaries`(`ONLY=<file>` 单篇 force 重跑调 prompt)。Prompt 在 `prompts/summary.md`,输出经 `cleanSummaryOutput` 清洗(去围栏/「摘要:」前缀/引号)+ `looksLikeRefusal` 校验,失败留空等下轮扫描
@@ -133,6 +144,8 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
 
 - **FxTwitter 优先**：主路径，`tweet.text.trim().length > 10` 视为有效
 - **Twitter Article**：`tweet.article` 存在时总是解析 Draft.js blocks + entityMap，**文章正文比 `tweet.text` 长则采用正文**。X Article 发布推文的 `tweet.text` 常是 100+ 字符预览（`raw_text` 末尾带指向 `x.com/i/article/...` 的 t.co），不可用 `text.trim().length <= 30` 当判断门槛——会丢掉完整正文（历史 bug：OtherSideBJ_2085175270185848897 只存了预览）
+- **引用推文带 X Article**：FxTwitter 会把「引用了一篇文章的引用推文」返回成外层 text 短（自身无 article）+ 被引用推文 text 是短预览（通常 >30 字，躲过 ≤30 重抓分支）+ `quote.article` 含完整正文。`expandQuoteOrRetweet` 必须直接 `parseArticleContent(q.article)`（正文长于预览即采用），否则只存预览丢全文（历史 bug：noahduck283_2091751867944735107 只存了 336 字预览）
+- **Jina 泛化标题**：Jina 降级路径的 `Title:` 可能是 X 页面级标题「用户名 (@handle) on X」，不是文章标题。`parseJinaAiContent` 命中该模式（`/\(@\w+\)\s*on\s*X$/`）时改用正文首个 markdown 标题，否则列表会显示成页面标题（历史 bug：leo_xiaolei 标题变「刘多肉 (@leo_xiaolei) on X」；存量修复跑 `scripts/fix-generic-x-titles.ts`）
 - **Jina AI 降级**：FxTwitter 失败后使用（国内不通，仅作后备）
 - **oEmbed 兜底**：最后手段
 - **全部失败**：返回明确错误信息

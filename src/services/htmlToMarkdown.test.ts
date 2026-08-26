@@ -68,6 +68,25 @@ Failed to load. Please try again.
     assert.ok(!/Failed to load/i.test(cleaned));
     assert.match(cleaned, /正文第一段/);
   });
+
+  it('strips Feishu TOC bullets and empty headings', () => {
+    const raw = `
+- [什么是Harness工程，为什么我要关心？](#CENgdWqIVohTD6xjEOecn3lAnwe)
+- [Show me the code](#doxcnxd2FEHcGME7AF6PgpNBtUe)
+
+#
+
+什么是Harness工程，为什么我要关心？
+
+正文内容。
+`;
+    const cleaned = cleanWebpageMarkdown(raw, { isFeishu: true });
+    assert.ok(!/什么是Harness工程，为什么我要关心？.*\(#CENgdWqIVohTD6xjEOecn3lAnwe\)/.test(cleaned), 'TOC bullet removed');
+    assert.ok(!/^#\s*$/m.test(cleaned), 'empty heading removed');
+    assert.match(cleaned, /正文内容/);
+    // 真正的 # 标题 + 文章标题不能误伤
+    assert.match(cleaned, /什么是Harness工程，为什么我要关心？/);
+  });
 });
 
 describe('contentScore', () => {
@@ -85,5 +104,79 @@ describe('contentScore', () => {
     assert.equal(b, '[IMG:0]');
     assert.equal(photos.length, 1);
     assert.equal(isUsableImageUrl('blob:http://x'), false);
+  });
+});
+
+describe('image URL hardening (Feishu telemetry scripts)', () => {
+  it('isUsableImageUrl rejects non-image assets', () => {
+    assert.equal(isUsableImageUrl('https://lf3-short.ibytedapm.com/slardar/fe/sdk-web/browser.cn.js?bid=docs_pc&x=1'), false);
+    assert.equal(isUsableImageUrl('https://x.com/app.css'), false);
+    assert.equal(isUsableImageUrl('https://x.com/font.woff2'), false);
+    assert.equal(isUsableImageUrl('https://x.com/app.js.map'), false);
+    assert.equal(isUsableImageUrl('https://x.com/pic.jpg'), true);
+    assert.equal(isUsableImageUrl('https://x.com/photo?w=400'), true);
+  });
+
+  it('pushPhoto decodes &amp; and skips script-style urls', () => {
+    const photos: { url: string; width: number; height: number }[] = [];
+    const m = pushPhoto(photos, 'https://lf3-short.ibytedapm.com/slardar/browser.cn.js?bid=a&amp;globalName=b');
+    assert.equal(m, '');
+    assert.equal(photos.length, 0);
+    const real = pushPhoto(photos, 'https://cdn.example.com/a.jpg?a=1&amp;b=2');
+    assert.equal(real, '[IMG:0]');
+    assert.equal(photos[0].url, 'https://cdn.example.com/a.jpg?a=1&b=2');
+  });
+});
+
+describe('Feishu code blocks (docx-code-block)', () => {
+  it('converts Feishu code block divs to fenced markdown and strips chrome', () => {
+    const html = `<div class="block docx-code-block" data-block-type="code">
+  <div class="code-block-header uneditable">
+    <div class="code-block-header-toolbar"><span class="code-block-header-btn-con"><button class="code-block-header-btn"><span>Plain Text</span></button></span></div>
+  </div>
+  <div class="code-block-content">
+    <div class="zone-container" data-zone-id="1">
+      <div class="ace-line" data-node="true">
+        <div class="code-line-wrapper" data-line-num="1"><span data-string="true">import os</span><span data-enter="true">​</span></div>
+        <div class="code-line-wrapper" data-line-num="2"><span data-string="true">    indented = 1</span></div>
+        <div class="code-line-wrapper" data-line-num="3"><span data-string="true"># comment</span></div>
+      </div>
+    </div>
+  </div>
+</div>`;
+    const photos: { url: string; width: number; height: number }[] = [];
+    const md = htmlToMarkdown(html, photos);
+    assert.match(md, /```plaintext/);
+    assert.match(md, /import os/);
+    assert.match(md, /indented = 1/);
+    assert.ok(!/Code block/.test(md));
+    assert.ok(!/Plain Text/.test(md));
+  });
+
+  it('maps known language labels', () => {
+    const html = `<div class="block docx-code-block"><div class="code-block-header-toolbar"><button class="code-block-header-btn"><span>Python</span></button></div><div class="code-block-content"><div class="code-line-wrapper" data-line-num="1"><span data-string="true">print(1)</span></div></div></div>`;
+    const md = htmlToMarkdown(html, []);
+    assert.match(md, /```python/);
+  });
+});
+
+describe('Feishu lists (docx-ordered-block)', () => {
+  it('joins number and content into ol/li', () => {
+    const html = `<div class="block docx-ordered-block" data-block-type="ordered">
+  <div class="list-wrapper ordered-list"><div class="list">
+    <div class="order orderUnedit">1.</div>
+    <div class="list-content"><div class="zone-container"><div class="ace-line"><span data-string="true">第一项内容</span></div></div></div>
+  </div></div>
+</div>
+<div class="block docx-ordered-block" data-block-type="ordered">
+  <div class="list-wrapper ordered-list"><div class="list">
+    <div class="order orderUnedit">2.</div>
+    <div class="list-content"><div class="zone-container"><div class="ace-line"><span data-string="true">第二项内容</span></div></div></div>
+  </div></div>
+</div>`;
+    const md = htmlToMarkdown(html, []);
+    assert.match(md, /1\.\s+第一项内容/);
+    assert.match(md, /2\.\s+第二项内容/);
+    assert.ok(!/^1\.\s*$/m.test(md), 'no orphan number line');
   });
 });

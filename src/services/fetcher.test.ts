@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 
-const { expandQuoteOrRetweet, parseJinaAiContent } = require('./fetcher') as typeof import('./fetcher');
+const { expandQuoteOrRetweet, parseJinaAiContent, extractBodyHtml } = require('./fetcher') as typeof import('./fetcher');
 
 // 复刻 FxTwitter 对「引用推文 + X Article」的返回形状：
 // 外层推文 text 短、自身无 article；被引用推文 text 是预览（>30 字）、
@@ -105,5 +105,30 @@ Markdown Content:
     } as any);
     // 带引号的标题走 quoteMatch 提取,不受泛化标题规则影响
     assert.strictEqual(result.title, '如何构建优秀的评估');
+  });
+});
+
+describe('extractBodyHtml — Feishu #docx 区域', () => {
+  it('优先取 #docx 平衡 div,排除 sidebar/breadcrumb/comments chrome', () => {
+    const html = `
+<html><head><title>t</title></head>
+<body>
+  <div class="sidebar-share-space"><span class="sidebar-share-space-ask-entry-text">Ask Wiki</span></div>
+  <div class="breadcrumb-container-item__text"><span>WaytoAGI</span></div>
+  <div id="mainContainer">
+    <div id="docx" class="garr-container">
+      <div class="block docx-text-block">正文第一段，这里需要超过 200 个字符才能命中 Feishu docx 区域守卫，避免退回到整页 body。</div>
+      <div class="block docx-text-block">第二段正文内容，继续填充足够的文本，确保长度判断通过并且内容结构符合预期，方便后续断言。</div>
+      <div class="block docx-code-block">code here</div>
+    </div>
+    <div id="docCommentContainer">Comments</div>
+  </div>
+</body></html>`;
+    const body = extractBodyHtml(html);
+    assert.match(body, /正文第一段/);
+    assert.match(body, /docx-code-block/);
+    assert.ok(!body.includes('Ask Wiki'));
+    assert.ok(!body.includes('WaytoAGI'));
+    assert.ok(!body.includes('Comments'));
   });
 });
