@@ -14,6 +14,15 @@ ENV PORT=3000
 ENV TZ=Asia/Shanghai
 
 COPY package*.json ./
-RUN npm install
+# @xenova/transformers 的 RawImage 模块在 import 时强校验 sharp(s==null 直接抛
+# "Unable to load image processing library"),所以容器里必须有真实可用的 sharp,stub 替代不可行。
+# sharp 0.32 的 install 脚本从 github 下载 libvips 和 sharp.node 预编译二进制(国内超时),
+# 用 npmmirror 镜像源重定向两个下载点:SHARP_DIST_BASE_URL 覆盖 libvips 下载,
+# npm_config_sharp_binary_host 覆盖 prebuild-install 的 sharp.node 下载。
+# onnxruntime-node 二进制内置在 npm 包里,无 install 脚本,不受影响。
+ENV SHARP_DIST_BASE_URL=https://npmmirror.com/mirrors/sharp-libvips
+ENV npm_config_sharp_binary_host=https://npmmirror.com/mirrors/sharp
+RUN npm install && \
+    npm rebuild better-sqlite3 --build-from-source
 
 EXPOSE 3000

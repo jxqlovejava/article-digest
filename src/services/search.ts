@@ -10,7 +10,12 @@ let embedderFailed = false;
 const DB_PATH = process.env.SEARCH_DB_PATH
   ? path.resolve(process.env.SEARCH_DB_PATH)
   : path.join(process.cwd(), 'data', 'search.db');
-const EMBEDDING_DIM = 384;
+// bge-small-zh-v1.5: 512 维中文语义向量。旧 all-MiniLM-L6-v2 是 384 维英文模型，
+// 对中文查询基本无效(语义检索一直是半死状态，且 @xenova/transformers 此前未装依赖、线上从未生效)
+const EMBED_MODEL = 'Xenova/bge-small-zh-v1.5';
+const EMBEDDING_DIM = 512;
+// bge 检索用法:短查询(问句)->长文档时给查询侧加指令前缀,文档侧不加
+const BGE_QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
 const SEMANTIC_TOP_K = 20;
 
 export interface SearchableArticle {
@@ -49,6 +54,23 @@ function openDb(): Database.Database {
       generatedAt INTEGER
     );
   `);
+
+  // Embedding model version: stored vectors from a different model/dim are
+  // garbage against new query vectors - wipe once on model swap so they regenerate.
+  db.exec(`CREATE TABLE IF NOT EXISTS search_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  const storedModel = (db
+    .prepare(`SELECT value FROM search_meta WHERE key = 'embedding_model'`)
+    .get() as { value: string } | undefined)?.value;
+  if (storedModel !== EMBED_MODEL) {
+    // 旧库升级路径:search_meta 是新增表,老库(无此表/无记录)存的是旧模型 384 维向量,
+    // 必须清掉让 backfill 重生成,否则与新查询向量混算产生垃圾相似度。
+    const vecCount = (db.prepare(`SELECT COUNT(*) AS c FROM articles_vec`).get() as { c: number }).c;
+    if (vecCount > 0) {
+      const wiped = db.prepare(`DELETE FROM articles_vec`).run().changes;
+      console.log(`[search] Embedding model changed (${storedModel || 'unknown'} -> ${EMBED_MODEL}), wiped ${wiped} stale vectors`);
+    }
+    db.prepare(`INSERT OR REPLACE INTO search_meta (key, value) VALUES ('embedding_model', ?)`).run(EMBED_MODEL);
+  }
 
   return db;
 }
@@ -97,10 +119,12 @@ async function getEmbedder(): Promise<((text: string) => Promise<Float32Array>) 
 
   try {
     // Dynamic import keeps startup fast when semantic search is not used.
-    // @ts-expect-error - @xenova/transformers is optional
     const { pipeline, env } = await import('@xenova/transformers');
     env.cacheDir = path.join(process.cwd(), 'data', '.cache', 'transformers');
-    const extractor = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', {
+    // 国内服务器访问 huggingface.co 不通;hf-mirror.com 可直连。可用 HF_REMOTE_HOST 覆盖。
+    env.allowLocalModels = false;
+    env.remoteHost = process.env.HF_REMOTE_HOST || 'https://hf-mirror.com';
+    const extractor = await pipeline('feature-extraction', EMBED_MODEL, {
       quantized: false,
     });
 
@@ -173,14 +197,18 @@ async function semanticSearch(query: string): Promise<string[]> {
   const embed = await getEmbedder();
   if (!embed) return [];
 
-  const queryVec = await embed(query);
+  // bge 检索约定:查询侧加指令前缀,文档侧(生成时)不加
+  const queryVec = await embed(BGE_QUERY_PREFIX + query);
   const rows = listVecStmt.all() as { fileName: string; embedding: Buffer }[];
 
   const scored = rows
     .map(row => {
+      // 维度不符的旧向量直接跳过(防混库产生 NaN 相似度)
+      if (row.embedding.byteLength !== EMBEDDING_DIM * 4) return null;
       const vec = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, EMBEDDING_DIM);
       return { fileName: row.fileName, score: cosineSimilarity(queryVec, vec) };
     })
+    .filter((item): item is { fileName: string; score: number } => item !== null)
     .filter(item => item.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, SEMANTIC_TOP_K);

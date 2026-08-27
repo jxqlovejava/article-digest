@@ -115,6 +115,16 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **问答回流**: `/api/qa` 与 `/api/qa/stream` 结束后 `traceQA()`(question + answerGist 500 字 + sources)写 L1 `data/memory/trace/qa/`;流式要求回答 ≥20 字才记(半截错误流不记)。Surface/eventType 均加 `'qa'`,L2 consolidation prompt 通用无需改
 - **已知既有问题**(2026-08-23 确认存在于 HEAD,与本次无关): `knowledge-api.test.ts` 挂起(express server 不关), `synthesis.test.ts` topic-cluster 用例 1 失败
 
+### 语义搜索（bge-small-zh-v1.5，512 维中文向量）
+
+- **模型**: 旧 `all-MiniLM-L6-v2`(384 维英文)对中文查询基本无效。换 `Xenova/bge-small-zh-v1.5`(512 维)。bge 检索约定:**查询侧加指令前缀**「为这个句子生成表示以用于检索相关文章:」,文档侧(生成时)不加
+- **模型切换清库**: `articles_vec` 存的是模型维数相关向量,换模型必须整表清空重生成。`search_meta` 表记 `embedding_model`;`openDb()` 检测记录 ≠ 当前模型且 `articles_vec` 有行时 `DELETE FROM articles_vec` 并 log。**老库升级路径**(search_meta 是新增表,老库无记录):`storedModel` 为 undefined 但可能有旧向量——按 `vecCount>0` 清,不能只看 `storedModel!==undefined`
+- **维度防混库**: `semanticSearch` 对 `byteLength !== EMBEDDING_DIM*4` 的向量直接跳过(防 NaN 相似度)
+- **模型权重下载**: huggingface.co 国内不通。`getEmbedder()` 设 `env.allowLocalModels=false` + `env.remoteHost = HF_REMOTE_HOST || 'https://hf-mirror.com'`;权重落 `data/.cache/transformers`(host 卷,首跑 ~95MB)。本地缓存已存在时 `allowLocalModels=false` 不影响读取(仍先查 cacheDir)
+- **存量回填**: `npm run backfill:embeddings`(`scripts/backfill-embeddings.js`,容器内 `node scripts/backfill-embeddings.js`,需要 dist/)。幂等(`INSERT OR REPLACE`),逐篇 title+author+正文前 4000 字
+- **Docker 镜像 sharp 坑**(踩过): `@xenova/transformers` 的 RawImage 模块 **import 时强校验 sharp**(`if(!s) throw "Unable to load image processing library"`),sharp 是硬依赖(非 optional)。**不能 stub sharp 为 null**(之前 `--ignore-scripts` + null stub 让整库 semantic 静默失效)。必须装真实 sharp: 其 0.32 install 脚本从 github 下载 libvips + sharp.node(国内超时),用 npmmirror 重定向两个下载点——`ENV SHARP_DIST_BASE_URL=https://npmmirror.com/mirrors/sharp-libvips`(覆盖 libvips)+ `ENV npm_config_sharp_binary_host=https://npmmirror.com/mirrors/sharp`(覆盖 prebuild-install 的 sharp.node)。sharper 装不上时 node-gyp 回退源码编译(镜像有 g++/make/python3)。`npm rebuild better-sqlite3 --build-from-source` 保证原生绑定确定
+- **`@xenova/transformers` 无 install 脚本**;onnxruntime-node 二进制内置 npm 包,不受 `--ignore-scripts`/镜像源影响
+
 ### 更新流程
 
 ```bash

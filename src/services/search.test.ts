@@ -239,7 +239,7 @@ describe('searchArticles with mocked embeddings', () => {
       const word = text.toLowerCase().includes('cat') ? 'cat'
         : text.toLowerCase().includes('dog') ? 'dog'
         : 'other';
-      return vecForWord(word, 384);
+      return vecForWord(word, 512);
     });
   });
 
