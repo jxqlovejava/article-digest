@@ -32,9 +32,11 @@ else
 fi
 echo "[deploy] $ACTIVE → $NEXT"
 
-# --- Build base image (skip if package.json unchanged) ---
+# --- Build base image (skip if package.json/package-lock/Dockerfile.base unchanged) ---
+# Dockerfile.base 里改了依赖安装方式(如 sharp 镜像源)时 package.json 可能没变,
+# 只 hash package*.json 会误判"up to date"沿用坏镜像,必须把 Dockerfile.base 一起算进去。
 BASE_IMAGE="tweet-base"
-BASE_HASH=$(md5sum "$BASE/package.json" "$BASE/package-lock.json" 2>/dev/null | md5sum | cut -d' ' -f1)
+BASE_HASH=$(md5sum "$BASE/package.json" "$BASE/package-lock.json" "$BASE/Dockerfile.base" 2>/dev/null | md5sum | cut -d' ' -f1)
 BASE_TAG_FILE="/tmp/tweet-base-hash"
 NEED_BASE_BUILD=true
 if [ -f "$BASE_TAG_FILE" ] && [ "$(cat "$BASE_TAG_FILE")" = "$BASE_HASH" ]; then
@@ -45,7 +47,10 @@ if [ -f "$BASE_TAG_FILE" ] && [ "$(cat "$BASE_TAG_FILE")" = "$BASE_HASH" ]; then
 fi
 if [ "$NEED_BASE_BUILD" = "true" ]; then
     echo "[deploy] Building base image..."
-    docker build --no-cache -f "$BASE/Dockerfile.base" -t "$BASE_IMAGE:latest" "$BASE"
+    # base 构建上下文只有 package*.json + Dockerfile.base,没有 src/ 可陈旧,缓存安全。
+    # 不用 --no-cache: 强开会让 apt-get 重跑(服务器 2026-08-27 起 ubuntu 仓库 GPG "invalid signature",
+    # --no-cache 构建必挂),且 apt/pip 层缓存命中只重跑 npm install,更快。
+    docker build -f "$BASE/Dockerfile.base" -t "$BASE_IMAGE:latest" "$BASE"
     echo "$BASE_HASH" > "$BASE_TAG_FILE"
 fi
 

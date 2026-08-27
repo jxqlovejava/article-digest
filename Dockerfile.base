@@ -17,10 +17,13 @@ COPY package*.json ./
 # @xenova/transformers 的 RawImage 模块在 import 时强校验 sharp(s==null 直接抛
 # "Unable to load image processing library"),所以容器里必须有真实可用的 sharp,stub 替代不可行。
 # sharp 0.32 的 install 脚本从 github 下载 libvips 和 sharp.node 预编译二进制(国内超时),
-# 用 npmmirror 镜像源重定向两个下载点:SHARP_DIST_BASE_URL 覆盖 libvips 下载,
-# npm_config_sharp_binary_host 覆盖 prebuild-install 的 sharp.node 下载。
+# 用 npmmirror 镜像源重定向两个下载点:
+# - npm_config_sharp_libvips_binary_host: sharp 把它当 distHost,URL 自动拼 /v8.14.5/{filename}。
+#   不能设 SHARP_DIST_BASE_URL(它被直接当 baseUrl 用,不带版本路径 -> 拼出
+#   ...sharp-libvipslibvips-... 404,报 "Prebuilt libvips binaries are not yet available")。
+# - npm_config_sharp_binary_host: prebuild-install 下载 sharp.node 的镜像源。
 # onnxruntime-node 二进制内置在 npm 包里,无 install 脚本,不受影响。
-ENV SHARP_DIST_BASE_URL=https://npmmirror.com/mirrors/sharp-libvips
+ENV npm_config_sharp_libvips_binary_host=https://npmmirror.com/mirrors/sharp-libvips
 ENV npm_config_sharp_binary_host=https://npmmirror.com/mirrors/sharp
 RUN npm install && \
     npm rebuild better-sqlite3 --build-from-source
