@@ -130,8 +130,10 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 ```bash
 npm run build
 # 用 scp 不用 rsync（rsync 有过多次漏同步的案例）
+# 改依赖/Dockerfile/deploy 时也要带上: Dockerfile.base package*.json deploy.sh(服务器 base 哈希含它们)
 scp -i ~/Documents/hermes.pem -r \
   src/ scripts/ public/ nginx.conf upstream.conf \
+  Dockerfile.base package.json package-lock.json deploy.sh \
   ubuntu@124.220.236.129:/home/ubuntu/tweet-disgest/
 # 验证
 ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
