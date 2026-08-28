@@ -84,6 +84,14 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **CSS 记忆点**: `.wechat-video-box`/`.wechat-videosnap-card` 只在 `renderTweetHtml()` 的 style 块（索引页无文章正文样式）
 - **已知残留**: 少数微信文章普通图片仍热链 mmbiz（保存时下载失败的 fallback），非空视频问题，不处理
 
+### 微信图片消息（小绿书 / 图片轮播帖）
+
+- **特征**: 无 `js_content`/`rich_media_content` 富文本、无 `var msg_title`/`var nickname`——元数据和正文全在 `window.cgiDataNew = {...}` JS 对象里：`nick_name`(作者)/`round_head_img`(头像)/`desc`(文案，`\x0a` 转义换行)/`picture_page_info_list`(轮播图数组)。标题靠 og:title fallback 也能拿到
+- **图片提取**: 主图 `cdn_url` 后紧跟 `width:`；`watermark_info`/`share_cover` 里也有 cdn_url 但后跟其他字段——用 `cdn_url:\s*'(...)',\s*width:` 严格匹配排除（宽匹配会多抓一倍水印/分享图）
+- **修法**(fetcher.ts fetchWechatArticle): 无 js_content 且 cgiData 含 `picture_page_info_list` → desc 拼 `<p>` + 图拼 `<img data-src>` 走既有 `[IMG:N]`→下载→COS 管线；author 增加 cgiDataNew `nick_name:` fallback
+- **og:article:author 空匹配坑**: 新模板该 meta 是 `content=""`，`[^"]*` 会匹配到空串 → author 落空成「微信公众号」。空匹配必须视为未命中继续走 fallback
+- **空正文防御**: 正文+图片+视频全空 → fetchWechatArticle 直接抛错（/api/archive 返回 500 用户可见），不再静默存空文章（历史教训：空文章存进索引用户以为"没抓到"，排查要翻 meta 才发现正文为空）
+
 ### 微信代码块处理（新式标题栏 / 旧式 pre）
 
 - **新式代码块**（`<section style="margin:0 0 20px;border-radius:8px;overflow:hidden">` 三点窗口标题栏 + 语言标签）: 脱离公众号页面标题栏很突兀。`transformWechatCodeBlocks()` 去掉标题栏、提取语言标签、拼接 `<p><span leaf>` 拆行的代码、`formatWechatCode()` 轻量格式化（JSON 用 `JSON.stringify(obj,null,2)` 美化,其余行尾/空行归一,不引入 prettier）、`hljs.highlight` 高亮 → `<pre><code class="hljs language-xxx">`

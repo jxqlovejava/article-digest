@@ -1988,6 +1988,10 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
 
   const html = response.data as string;
 
+  // 图片消息(小绿书)等新模板把元数据/正文放在 window.cgiDataNew 对象里(非 var 赋值)
+  const cgiIdx = html.indexOf('window.cgiDataNew');
+  const cgiData = cgiIdx >= 0 ? html.slice(cgiIdx, cgiIdx + 400000) : '';
+
   // Title: var msg_title = htmlDecode('xxx') — string inside is still entity-encoded;
   // WeChat runs htmlDecode at runtime; we must normalizeScrapedText ourselves.
   let title = '';
@@ -2015,9 +2019,10 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   // Guard: title truncation is done after content processing (see below).
 
   // Author — same htmlDecode / entity issue as title (e.g. 营销&amp;交易技术)
+  // 注意 og:article:author 可能是空 content=""，空匹配要视为未命中继续走后续 fallback
   let author = '';
   const authorMeta = html.match(/<meta[^>]*property="og:article:author"[^>]*content="([^"]*)"/i);
-  if (authorMeta) {
+  if (authorMeta && authorMeta[1].trim()) {
     author = authorMeta[1];
   } else {
     const nicknameMatch = html.match(/var nickname\s*=\s*htmlDecode\(['"](.+?)['"]\)/);
@@ -2034,6 +2039,11 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   if (!author) {
     const nick2 = html.match(/var\s+(?:profile_nickname|nick_name)\s*=\s*(?:htmlDecode\()?['"](.+?)['"]\)?/);
     if (nick2) author = nick2[1];
+  }
+  // cgiDataNew 对象属性风格(图片消息/小绿书等新模板): nick_name: '...'
+  if (!author && cgiData) {
+    const cgiNick = cgiData.match(/\bnick_name\s*:\s*'((?:[^'\\]|\\.)*)'/);
+    if (cgiNick) author = cgiNick[1];
   }
   author = normalizeAuthorField(author);
 
@@ -2104,6 +2114,24 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     if (fallbackMatch) {
       contentHtml = fallbackMatch[1].trim();
       console.warn('[wechat] js_content empty — used rich_media_content fallback');
+    }
+  }
+
+  // 图片消息(小绿书): 没有 js_content 富文本,正文 = cgiDataNew.desc 文案 +
+  // picture_page_info_list 轮播图。拼成 <p> + <img data-src> 走既有 [IMG:N] 管线。
+  if (!contentHtml && cgiData.includes('picture_page_info_list')) {
+    // 主图 cdn_url 后紧跟 width:;watermark_info/share_cover 里的 cdn_url 不是,借此排除
+    const pics = [...cgiData.matchAll(/cdn_url:\s*'(https?:\/\/mmbiz[^']+)',\s*width:/g)].map(m => m[1]);
+    if (pics.length > 0) {
+      const unescapeJs = (t: string) =>
+        t.replace(/\\x([0-9a-fA-F]{2})/g, (_m: string, h: string) => String.fromCharCode(parseInt(h, 16)))
+         .replace(/\\'/g, "'");
+      const descM = cgiData.match(/\bdesc\s*:\s*'((?:[^'\\]|\\.)*)'/);
+      const caption = descM ? unescapeJs(descM[1]).trim() : '';
+      const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const paras = caption.split('\n').map(l => l.trim()).filter(Boolean).map(l => `<p>${escHtml(l)}</p>`).join('\n');
+      contentHtml = [paras, ...pics.map(u => `<img data-src="${u}">`)].filter(Boolean).join('\n');
+      console.warn(`[wechat] no js_content — image-carousel post, ${pics.length} pics from cgiDataNew`);
     }
   }
 
@@ -2259,6 +2287,12 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   } else if (finalTitle.length > MAX_TITLE_LEN) {
     console.warn(`[wechat] Title is ${finalTitle.length} chars — truncating to ${MAX_TITLE_LEN}`);
     finalTitle = finalTitle.substring(0, MAX_TITLE_LEN);
+  }
+
+  // 空正文防御: 正文和媒体全空说明提取失败(新模板/验证页),抛错让调用方可见,
+  // 而不是静默存出一篇空文章(/api/archive 会返回 500)
+  if (!finalText.trim() && photos.length === 0 && wechatVideos.length === 0) {
+    throw new Error('微信文章正文提取失败(可能遇到新模板或验证页)');
   }
 
   return {
