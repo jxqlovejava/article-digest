@@ -2071,6 +2071,17 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     const cgiNick = cgiData.match(/\bnick_name\s*:\s*'((?:[^'\\]|\\.)*)'/);
     if (cgiNick) author = cgiNick[1];
   }
+  // mp-common-profile 关注卡片(最后手段——新模板可能连 var nickname 都没有):
+  // 卡片 data-id 是公众号 biz,优先取与页面 var biz 一致的卡片,
+  // 防止把文中推荐别人公众号的卡片误当作者
+  if (!author) {
+    const cards = html.match(/<mp-common-profile\b[^>]*>/g) || [];
+    const pageBiz = (html.match(/var\s+biz\s*=\s*['"]([^'"]+)['"]/) || [])[1] || '';
+    const attr = (tag: string, k: string) => (tag.match(new RegExp(`\\bdata-${k}="([^"]*)"`)) || [])[1] || '';
+    const nicks = cards.map(c => ({ nick: attr(c, 'nickname'), id: attr(c, 'id') })).filter(c => c.nick);
+    const own = nicks.find(c => pageBiz && c.id === pageBiz) || (!pageBiz ? nicks[0] : undefined);
+    if (own) author = own.nick;
+  }
   author = normalizeAuthorField(author);
 
   // Author avatar: try round_head_img (from cgiDataNew) first, then head_img_url

@@ -90,6 +90,8 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **图片提取**: 主图 `cdn_url` 后紧跟 `width:`；`watermark_info`/`share_cover` 里也有 cdn_url 但后跟其他字段——用 `cdn_url:\s*'(...)',\s*width:` 严格匹配排除（宽匹配会多抓一倍水印/分享图）
 - **修法**(fetcher.ts fetchWechatArticle): 无 js_content 且 cgiData 含 `picture_page_info_list` → desc 拼 `<p>` + 图拼 `<img data-src>` 走既有 `[IMG:N]`→下载→COS 管线；author 增加 cgiDataNew `nick_name:` fallback
 - **og:article:author 空匹配坑**: 新模板该 meta 是 `content=""`，`[^"]*` 会匹配到空串 → author 落空成「微信公众号」。空匹配必须视为未命中继续走 fallback
+- **author 最终 fallback: mp-common-profile 卡片**: 新模板可能连 `var nickname` 都没有，全链路落空成「微信公众号」（2026-08 发现 32 篇存量全是）。正文 `<mp-common-profile data-nickname data-id>` 的 data-id 就是公众号 biz，取与页面 `var biz` **一致**的卡片区昵称——防把文中推荐别人公众号的卡片当作者；页面无 var biz 时取第一张卡
+- **重存改名坑**: fileName = `作者_<id>.html`，作者修正后重存会生成**新文件**而非原地更新（saveTweetInternal 的按 URL 复用有 `startsWith(baseName+'_')` 门），旧文件要手动 `/api/delete`——**id 必须带 .html 后缀**（直接当文件名用），且 delete 会把 tweetUrl 加 blocked（新条目已存在，无影响）
 - **空正文防御**: 正文+图片+视频全空 → fetchWechatArticle 直接抛错（/api/archive 返回 500 用户可见），不再静默存空文章（历史教训：空文章存进索引用户以为"没抓到"，排查要翻 meta 才发现正文为空）
 
 ### 微信排版清洗（秀米嵌套 section 挤压正文）
