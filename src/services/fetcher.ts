@@ -1970,6 +1970,32 @@ function transformWechatCodeBlocks(text: string): string {
   });
 }
 
+/**
+ * 秀米等编辑器产出的微信文章把 <section style="padding: 0px 16px"> 逐级嵌套
+ * (实测单篇 453 个 section、最深 65 层,44 层带 16px 横向 padding),脱离微信 CSS
+ * 后文本被逐层挤压——实测段落渲染宽度从 286px 一路掉到 66px。微信内联样式全是
+ * 展示性的,渲染应交给本站 CSS。这里:
+ *   1. 删零宽占位 svg(viewbox="0 0 1 1",秀米垂直节奏占位,剥样式后会显成 300×150 灰盒)
+ *   2. 删 <mp-common-profile> 关注卡片(自定义元素,脱离微信环境渲染为空白块)
+ *   3. 剥掉 section/div/p 的整条 style(保留 display:none——微信用它藏模板噪音,
+ *      剥掉会让隐藏元素全部显形)
+ * 注意: 必须在 transformWechatCodeBlocks 之后跑(新式代码块靠 section style 识别);
+ * span/a 的内联样式保留(实测无布局属性,是下划线/加粗等文本级强调)。
+ * 存量文章修复: scripts/repair-wechat-layout.ts 复用本函数。
+ */
+export function sanitizeWechatLayout(html: string): string {
+  let out = html.replace(/<svg\b[^>]*\bviewbox="0 0 1 1"[^>]*>(?:\s*<\/svg>)?/gi, '');
+  out = out.replace(/<mp-common-profile\b[^>]*>(?:\s*<\/mp-common-profile>)?/gi, '');
+  out = out.replace(
+    /<(section|div|p)\b([^>]*?)\sstyle="([^"]*)"([^>]*)>/gi,
+    (_m: string, tag: string, before: string, style: string, after: string) => {
+      if (/display\s*:\s*none/i.test(style)) return `<${tag}${before}${after} style="display:none">`;
+      return `<${tag}${before}${after}>`;
+    }
+  );
+  return out;
+}
+
 /** Escape a URL for embedding in an HTML attribute value. */
 function escapeHtmlAttr(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -2258,6 +2284,9 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
 
   // 微信新式代码块:去三点标题栏 + highlight.js 高亮 + 轻量格式化
   text = transformWechatCodeBlocks(text);
+
+  // 剥掉秀米/微信编辑器残留的嵌套 section 布局样式(逐层 padding 把文本挤成窄栏)
+  text = sanitizeWechatLayout(text);
 
   const id = extractWechatId(url);
 

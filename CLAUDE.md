@@ -92,6 +92,13 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **og:article:author 空匹配坑**: 新模板该 meta 是 `content=""`，`[^"]*` 会匹配到空串 → author 落空成「微信公众号」。空匹配必须视为未命中继续走 fallback
 - **空正文防御**: 正文+图片+视频全空 → fetchWechatArticle 直接抛错（/api/archive 返回 500 用户可见），不再静默存空文章（历史教训：空文章存进索引用户以为"没抓到"，排查要翻 meta 才发现正文为空）
 
+### 微信排版清洗（秀米嵌套 section 挤压正文）
+
+- **根因**: 秀米等编辑器把 `<section style="padding: 0px 16px">` **逐级嵌套**（实测单篇 453 个 section、最深 65 层、44 层带 16px 横向 padding），脱离微信 CSS 后文本被逐层挤压——段落渲染宽度从 286px 一路掉到 66px（越是文章尾部越窄）。历史 bug：a16z 文（wechat_uH1EcZK4xzYyu6vUpf7OPA）
+- **修法**: `sanitizeWechatLayout()`（fetcher.ts，export，存量脚本复用）在 `transformWechatCodeBlocks` **之后**跑（新式代码块靠 section style 识别，顺序不能反）：① 删零宽占位 svg（`viewbox="0 0 1 1"`，秀米垂直节奏占位——**剥样式后会显成 300×150 灰盒**，必须整个删）② 删 `<mp-common-profile>` 关注卡片（自定义元素脱离微信环境渲染为空白块）③ 剥掉 `section/div/p` 的整条 style，**保留 display:none**（微信用它藏模板噪音，剥掉会全部显形）
+- **span/a 不剥**: 实测其内联样式无布局属性，是下划线/加粗等文本级强调
+- **存量修复**: `scripts/repair-wechat-layout.ts`（容器内 `node -r ts-node/register/transpile-only`，只处理 article-content 区域，`.bak-layout` 备份，幂等；渲染模板边界 `<div class="article-content">`/`<div class="article-footer">`，闭合 div 取 footer 前最后一个）
+
 ### 微信代码块处理（新式标题栏 / 旧式 pre）
 
 - **新式代码块**（`<section style="margin:0 0 20px;border-radius:8px;overflow:hidden">` 三点窗口标题栏 + 语言标签）: 脱离公众号页面标题栏很突兀。`transformWechatCodeBlocks()` 去掉标题栏、提取语言标签、拼接 `<p><span leaf>` 拆行的代码、`formatWechatCode()` 轻量格式化（JSON 用 `JSON.stringify(obj,null,2)` 美化,其余行尾/空行归一,不引入 prettier）、`hljs.highlight` 高亮 → `<pre><code class="hljs language-xxx">`
