@@ -253,6 +253,7 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
   - 数据指标：`article-stats` 内等间距 `stat`
 - **菜单**：未读显示"标为已读"（调 `markRead`），已读显示"标为未读"（调 `markUnread`）
 - **正文图片按原始尺寸渲染**：`.tweet-inline-img` 是 `max-width: 100%` + `margin: 20px auto`（原始尺寸、上限容器宽、居中），**不是 `width: 100%`**——否则微信栏目装饰图(324×124)、小程序码(430×430)等小图被拉满全宽显示成"图标过大"。大图(≥容器宽)视觉不变。视频封面盒 `.wechat-video-box .tweet-inline-img` 保持 `width: 100%` 铺满。存量修复 `scripts/migrate-inline-img-natural-size.ts`（3 个历史 CSS 变体精确替换，`.bak-inlineimg` 备份，幂等）
+- **原文显式显示宽度必须保留**（2026-09-11 补）：上一条只解决"小图不被拉伸"，但**大原图被作者按 px 缩小显示**的情况照样错——公众号编辑器把图标/二维码设成固定 px（实测 430×430 的小程序码 `style="width:140px;height:140px"`、628×248 横幅 `width:235px`、372×1214 长条 `width:142px`、1080 横幅 `width:661px !important`）。旧收割只取 url（`photos.push({url,width:0,height:0})`）→ 宽度丢失 → 渲染成自然尺寸塞满整栏。修法：`parseWechatImgDisplayWidth()`（fetcher.ts，从 `<img>` style 抓 px 宽度存 `TweetPhoto.displayWidth`）+ renderer 输出内联 `style="width:Npx"`。**只设 width 不设 max-width**——内联 `max-width` 会盖掉 class 的 `max-width:100%`，661px 横幅在窄屏溢出；只设 width 时 class 的 max-width 仍在，效果 = `min(原文宽度, 容器宽)`。正则坑：前缀要含引号（`[;\s"']`），否则 `style="width: 142px"` 这种首个声明匹配不上；不能误匹配 `max-width`（靠连字符前缀卡住）；`data-w` ≤ 该宽度时丢弃（防上采样）。存量修复 `scripts/repair-wechat-img-width.ts`（`<url>` | `--all` | `--dry-run`，容器内 `node -r ts-node/register/transpile-only`，幂等）——**宽度只存在于原文 HTML，存量文章的 img 已换成 `[IMG:N]` 标记，本地恢复不了，只能重抓**
 
 ### 5. API
 
