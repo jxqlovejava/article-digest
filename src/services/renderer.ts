@@ -232,12 +232,15 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
 
   // Step 1: replace [IMG:N] and [VIDEO:N] with safe markers
   const imgMap: string[] = [];
+  /** 与 imgMap 同序:原文作者指定的显示宽度(px),0 = 不限宽。见 TweetPhoto.displayWidth。 */
+  const imgDisplayWidths: number[] = [];
   let text = tweet.text.replace(/\[IMG:(\d+)\]/g, (_, idx) => {
     const i = parseInt(idx, 10);
     referencedImgIndices.add(i);
     const src = localImagePaths[i] || allImageUrls[i] || '';
     if (src) {
       imgMap.push(src);
+      imgDisplayWidths.push(tweet.media?.photos?.[i]?.displayWidth || 0);
       return `<!--IMG:${imgMap.length - 1}-->`;
     }
     return '';
@@ -324,8 +327,15 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
   // alt: wechat/webpage use 配图; twitter keeps 推文图片 (screen readers / broken-img fallback)
   const imgAlt = isWechat || isWebpage ? '配图' : '推文图片';
   contentHtml = contentHtml.replace(/<!--IMG:(\d+)-->/g, (_, idx) => {
-    const src = imgMap[parseInt(idx, 10)];
-    return src ? `<img src="${src}" alt="${imgAlt}" loading="lazy" class="tweet-inline-img" />` : '';
+    const n = parseInt(idx, 10);
+    const src = imgMap[n];
+    if (!src) return '';
+    // 原文明确定过显示宽度的图标/二维码:内联 width 卡住。只设 width 不设 max-width ——
+    // 内联 max-width 会盖掉 .tweet-inline-img 的 max-width:100%,窄屏(661px 的横幅)会溢出;
+    // 只设 width 时 class 的 max-width:100% 仍在,效果 = min(原文宽度, 容器宽)。
+    const displayWidth = imgDisplayWidths[n] || 0;
+    const widthAttr = displayWidth > 0 ? ` style="width:${displayWidth}px"` : '';
+    return `<img src="${src}" alt="${imgAlt}" loading="lazy" class="tweet-inline-img"${widthAttr} />`;
   });
 
   // Step 4: append unreferenced media (regular tweets without [IMG:N]/[VIDEO:N] markers)

@@ -695,6 +695,12 @@ export interface TweetPhoto {
   url: string;
   width: number;
   height: number;
+  /**
+   * 原文作者指定的显示宽度(px), 0 = 不限宽(按原始尺寸、上限容器宽)。
+   * 微信编辑器把图标/二维码等设成固定 px(430×430 的码显示成 140px),丢了它
+   * 小图会被拉成整栏宽 —— 见 parseWechatImgDisplayWidth。
+   */
+  displayWidth?: number;
 }
 
 export interface TweetVideo {
@@ -1971,6 +1977,27 @@ function transformWechatCodeBlocks(text: string): string {
 }
 
 /**
+ * 取微信原文 <img> 上作者指定的显示宽度(px);0 表示不限宽。
+ *
+ * 公众号编辑器把图标/二维码等小图按固定 px 设定(实测:430×430 的小程序码
+ * style="width:140px;height:140px"、628×248 的横幅 width:235px、372×1214 的
+ * 长条 width:142px)。丢掉这个值 → 渲染端只剩自然尺寸,小图标被拉成整栏宽。
+ * 只认 px:百分比(width:100%)等同于不限宽,和默认行为一致。
+ * 注意边界:不能误匹配 max-width —— 用 [;\s"'] 卡住前缀(max-width 前是连字符,
+ * 而 style="width:..." 这种首个声明前面是引号,漏了引号会整条 style 匹配不上)。
+ * 比原图还宽的值丢弃(data-w 是自然宽度):那是上采样,只会更糊。
+ */
+function parseWechatImgDisplayWidth(imgTag: string): number {
+  const m = imgTag.match(/(?:^|[\s;"'])width\s*:\s*(\d+(?:\.\d+)?)px/i);
+  if (!m) return 0;
+  const px = Math.round(parseFloat(m[1]));
+  if (!Number.isFinite(px) || px <= 0) return 0;
+  const natural = imgTag.match(/\bdata-w="(\d+)"/i);
+  if (natural && px >= parseInt(natural[1], 10)) return 0;
+  return px;
+}
+
+/**
  * 秀米等编辑器产出的微信文章把 <section style="padding: 0px 16px"> 逐级嵌套
  * (实测单篇 453 个 section、最深 65 层,44 层带 16px 横向 padding),脱离微信 CSS
  * 后文本被逐层挤压——实测段落渲染宽度从 286px 一路掉到 66px。微信内联样式全是
@@ -2218,16 +2245,16 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   // Extract images from data-src, replace with [IMG:N] markers
   const photos: TweetPhoto[] = [];
   let text = contentHtml;
-  text = text.replace(/<img[^>]*data-src="([^"]+)"[^>]*>/g, (_match, dataSrc) => {
-    photos.push({ url: dataSrc, width: 0, height: 0 });
+  text = text.replace(/<img[^>]*data-src="([^"]+)"[^>]*>/g, (match, dataSrc) => {
+    photos.push({ url: dataSrc, width: 0, height: 0, displayWidth: parseWechatImgDisplayWidth(match) });
     return `[IMG:${photos.length - 1}]`;
   });
   // Also handle lazy-loaded src (fallback)
-  text = text.replace(/<img[^>]*src="([^"]+)"[^>]*>/g, (_match, src) => {
-    if (src.startsWith('data:') || src.startsWith('//')) return _match;
+  text = text.replace(/<img[^>]*src="([^"]+)"[^>]*>/g, (match, src) => {
+    if (src.startsWith('data:') || src.startsWith('//')) return match;
     const existing = photos.findIndex(p => p.url === src);
     if (existing >= 0) return `[IMG:${existing}]`;
-    photos.push({ url: src, width: 0, height: 0 });
+    photos.push({ url: src, width: 0, height: 0, displayWidth: parseWechatImgDisplayWidth(match) });
     return `[IMG:${photos.length - 1}]`;
   });
 
