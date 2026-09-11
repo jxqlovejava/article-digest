@@ -205,3 +205,38 @@ describe('toThumbnailUrl — fxTwitter 视频封面可能是对象', () => {
     assert.equal(toThumbnailUrl(123 as unknown), '');
   });
 });
+
+describe('飞书附件文档空壳防御（waytoagi 历史 bug）', () => {
+  it('jina-md 的 data:svg 占位图被剥除，不留字面 markdown', () => {
+    const raw = `Title: X（Twitter）发帖&增长方法与技巧-向阳乔木 - Feishu Docs
+
+URL Source: https://waytoagi.feishu.cn/wiki/xxx
+
+Markdown Content:
+# X（Twitter）发帖&增长方法与技巧-向阳乔木
+
+图片版
+
+![](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)
+
+![Image 1](blob:http://localhost/50f587834ece53b59ef847e5a32d4650)
+`;
+    const r = parseJinaMarkdownPayload(raw, true);
+    assert.ok(!r.text.includes('data:image'), `text 不应残留 data: 图: ${r.text}`);
+    assert.ok(!r.text.includes('blob:'), `text 不应残留 blob: 图: ${r.text}`);
+    assert.equal(r.photos.length, 0);
+  });
+
+  it('正文只剩标题+「图片版」且无图 → 判空壳', () => {
+    const { isHollowWebpageContent } = require('./fetcher') as typeof import('./fetcher');
+    const hollow = '# X（Twitter）发帖&增长方法与技巧-向阳乔木\n\n图片版\n\n';
+    assert.equal(isHollowWebpageContent(hollow, 0), true);
+  });
+
+  it('有可用图片 或 正文足够长 → 不判空壳', () => {
+    const { isHollowWebpageContent } = require('./fetcher') as typeof import('./fetcher');
+    assert.equal(isHollowWebpageContent('图片版', 4), false);
+    const longText = '这是一段'.repeat(60);
+    assert.equal(isHollowWebpageContent(longText, 0), false);
+  });
+});

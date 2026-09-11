@@ -113,6 +113,7 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **两种 SSR 布局**: 旧 `<div id="docx">` + 新 `wiki-ssr-content-box`/`root-render-unit-container`（`extractFeishuDocx` 都取平衡 div，strip script/style）。新布局内容在第二个 content-box（第一个是 183B CSS 壳）；`root-render-unit-container` 更干净但可能漏图，用 content-box
 - **泛化标题**: Feishu `<title>`/Jina `Title:` 常退化成 "Docs" → `isGenericDocTitle` 命中后回退到正文首个 h1（jina-md 和 HTML 两个路径都处理）
 - **签名图**: `internal-api-drive-stream.feishu.cn/...stream/download/` 是 auth 签名 URL（401），`isUsableImageUrl` 直接拒绝（否则破图）
+- **附件型文档空壳防御**: 飞书「图片版/附件」文档的图存在 wiki 空间 drive(非公开,401),Jina 只抓回 `![](data:image/svg+xml;base64...)` 占位符或 `blob:` URL + 「Unable to print/附件不支持打印」噪音。修法: `cleanWebpageMarkdown` 剥 `data:`/`blob:` 图片 markdown(extractMarkdownImages 只匹配 https?://,不剥会留字面破图) + feishuNoise 加「附件不支持打印/N words/NaN 字」 + `fetchWebPage` 终点 `isHollowWebpageContent()`(有效文本 <120 字且 0 可用图 → 抛错,/api/archive 返回 500,不静默存空文章——历史 bug: waytoagi HzDTwHTekiUecpk99dMcAj0Dndd 存成 41 字空壳)
 - **空头像**: `s3-imfile.feishucdn.com/static-resource/` + `cut_type=default-face` 是飞书 UI 占位/头像（640×640 全透明 PNG，配 `user 6116` 编辑者信息），`isChromeImageUrl` 拒绝——否则文章开头出现大空图
 - **ID 碰撞**: `generateWebPageId` 以前截断 base64 到 24 字符——同空间飞书 URL 前缀相同 → 新文档覆盖旧文档。已改完整 base64（唯一）；`saveTweetInternal` 按 `tweetUrl` 复用已有 fileName（重存更新同篇、迁移旧截断 id）
 - **截断 URL 双检**: Jina 把飞书原文链接显示文本截断成 `.../status/20921...` → auto-archive（renderer.ts）和 hide-referenced 链接替换（renderer.ts）都加 `after 是 .…\w- 则跳过` 防护，否则假短 id + 真长 id 都被检测 → 存两个隐藏子文章而非内联合并；URL 已是 markdown 链接目标（前面是 `(`）时不再包裹 `[@user/status/id](url)`，避免 href 双重包裹
@@ -251,6 +252,7 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
   - 元数据分行：作者名（`meta-author`）+ 时间（`meta-time`）
   - 数据指标：`article-stats` 内等间距 `stat`
 - **菜单**：未读显示"标为已读"（调 `markRead`），已读显示"标为未读"（调 `markUnread`）
+- **正文图片按原始尺寸渲染**：`.tweet-inline-img` 是 `max-width: 100%` + `margin: 20px auto`（原始尺寸、上限容器宽、居中），**不是 `width: 100%`**——否则微信栏目装饰图(324×124)、小程序码(430×430)等小图被拉满全宽显示成"图标过大"。大图(≥容器宽)视觉不变。视频封面盒 `.wechat-video-box .tweet-inline-img` 保持 `width: 100%` 铺满。存量修复 `scripts/migrate-inline-img-natural-size.ts`（3 个历史 CSS 变体精确替换，`.bak-inlineimg` 备份，幂等）
 
 ### 5. API
 

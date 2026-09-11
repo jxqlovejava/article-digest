@@ -429,7 +429,8 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
     [data-theme="dark"] .article-content a[href^="/articles/"] { color: #6cb4ee; }
     .article-content strong { font-weight: 700; color: var(--text); }
     .header-img { display: block; width: 100%; height: auto; margin: 0 0 20px; border-radius: 8px; box-shadow: 0 4px 12px var(--shadow-sm); }
-    .tweet-inline-img { display: block; width: 100%; height: auto; border-radius: 8px; margin: 20px 0; box-shadow: 0 4px 12px var(--shadow-sm); }
+    /* 图片按原始尺寸渲染(上限容器宽)并居中:小图标/栏目装饰图不再被强行拉满全宽 */
+    .tweet-inline-img { display: block; max-width: 100%; height: auto; border-radius: 8px; margin: 20px auto; box-shadow: 0 4px 12px var(--shadow-sm); }
     .tweet-inline-video { display: block; width: 100%; max-height: 480px; border-radius: 8px; margin: 20px 0; background: #000; box-shadow: 0 4px 12px var(--shadow-sm); }
     /* 微信视频盒:封面图 + 居中播放按钮,点击跳转微信视频页(微信 video_iframe 脱离公众号页面会空白) */
     .wechat-video-box { position: relative; margin: 20px 0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 12px var(--shadow-sm); background: #000; min-height: 160px; }

@@ -2705,6 +2705,21 @@ function ensurePhotoMarkers(text: string, photos: TweetPhoto[]): string {
   return `${text}\n\n${missing.join('\n')}\n`.trim();
 }
 
+/**
+ * 空壳判定: 有效正文极少且没有可用图片(如飞书附件图床需登录权限,抓到的
+ * 只是标题+「图片版」+占位符)。命中则抛错让 /api/archive 返回 500,而不是
+ * 静默存出一篇只有占位符的空文章(用户会以为"没抓到",排查要翻 meta 才发现)。
+ */
+export function isHollowWebpageContent(text: string, photoCount: number): boolean {
+  if (photoCount > 0) return false;
+  const plainLen = text
+    .replace(/\[IMG:\d+\]/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\s+/g, '').length;
+  return plainLen < 120;
+}
+
 /** Fetch any web page via Jina AI (+ direct HTML fallback for Feishu) → Markdown. */
 export async function fetchWebPage(url: string): Promise<FetchedTweet> {
   const feishu = isFeishuUrl(url);
@@ -2872,6 +2887,13 @@ export async function fetchWebPage(url: string): Promise<FetchedTweet> {
       )
       .join(', ')} chosen=${best.source} final=${text.length}c/${photos.length}img`
   );
+
+  // 空壳防御(历史 bug: waytoagi 飞书附件文档抓成「标题+图片版+占位SVG」空文章)
+  if (isHollowWebpageContent(text, photos.length)) {
+    throw new Error(
+      '网页正文提取失败(内容可能需要登录权限,或为纯附件/图片型文档)'
+    );
+  }
 
   // Extract domain
   let domain = '';

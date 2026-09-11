@@ -367,8 +367,12 @@ export function cleanWebpageMarkdown(
   t = t.replace(/^Markdown Content:\s*$/gim, '');
   t = t.replace(/^Warning:\s*.+$/gm, '');
 
-  // Drop blob image leftovers in markdown
+  // Drop blob/data image leftovers in markdown — these can never be archived
+  // (blob: dies with the source page session; data:svg is a lazy-load placeholder
+  // Jina captures for Feishu auth-gated attachments). extractMarkdownImages only
+  // matches https?:// so without this strip they survive as literal broken imgs.
   t = t.replace(/!?\[[^\]]*\]\(blob:[^)]+\)/gi, '');
+  t = t.replace(/!?\[[^\]]*\]\(data:[^)]+\)/gi, '');
   t = t.replace(/^blob:https?:\/\/\S+\s*$/gim, '');
 
   if (opts.isFeishu) {
@@ -390,7 +394,11 @@ export function cleanWebpageMarkdown(
       /^Copy link\s*$/gim,
       /^Open in( app| desktop)?\s*$/gim,
       /^Unable to print\s*$/gim,
+      /^附件不支持打印\s*$/gim,
       /^Failed to load\.?\s*(Please try again\.?)?\s*$/gim,
+      // Jina 渲染的飞书字数统计页脚(「0 words」/「NaN 字」)
+      /^[\d,]+\s+words?$/gim,
+      /^NaN\s*字\s*$/gim,
       /^Loading(\.\.\.|…)?\s*$/gim,
       /^请稍后重试\s*$/gim,
       /^加载失败\s*$/gim,
