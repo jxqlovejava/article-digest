@@ -383,3 +383,4 @@ curl -X POST http://localhost:3000/api/archive \
 ## 参考
 
 - [iusztinpaul/ai-research-os-workshop](https://github.com/iusztinpaul/ai-research-os-workshop) — 把第二大脑变成由 agent 维护的活研究记忆：本地 AI skills 从 Obsidian 笔记、Readwise 高亮、GitHub 仓库、YouTube 视频、网页链接、PDF 等来源构建可持续积累的 markdown 研究 wiki（raw 来源 → wiki/sources 摘要 → concepts/entities/comparisons 综合页），与本项目的知识管理、三层记忆、跨文章关联思路相通
+- [Tencent/WeKnora](https://github.com/Tencent/WeKnora) — 腾讯开源的 LLM 知识框架：文档解析入库 → 语义检索（向量+关键词混合召回、rerank）→ RAG 问答与 agent 推理 → 自动 wiki 维护；与本项目的摘要层、递进式 RAG（摘要筛选→原文展开）、bge 中文向量语义搜索思路相通，可参考其检索召回与知识组织设计
