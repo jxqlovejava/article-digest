@@ -1997,15 +1997,107 @@ function parseWechatImgDisplayWidth(imgTag: string): number {
   return px;
 }
 
+/** 给开标签注入 class(已有 class 则追加,已含该类则原样返回)。 */
+function addClassToTag(tag: string, cls: string): string {
+  if (new RegExp(`\\bclass="[^"]*\\b${cls}\\b`).test(tag)) return tag;
+  const cm = tag.match(/\bclass="([^"]*)"/);
+  if (cm) return tag.replace(cm[0], `class="${cm[1]} ${cls}"`);
+  return tag.replace(/^<(\w+)/, `<$1 class="${cls}"`);
+}
+
+/**
+ * 把微信原文里「靠内联背景色表达」的语义抢在全局剥 background 之前转成 class:
+ *   1. span 饱和黄/橙底 → wx-hl(文字高亮,渲染端亮/暗主题各自配色)
+ *   2. section/div/p 浅色底(亮度>0.85,或 rgba 微透明 tint 如 rgba(0,0,0,0.05)) →
+ *      wx-box(速读/引用盒,渲染端给灰底+内边距+圆角;透明 a=0 与 transparent 不算)
+ */
+export function markWechatHighlightsAndBoxes(html: string): string {
+  const colorOf = (style: string): { r: number; g: number; b: number; a: number } | null => {
+    const bg = style.match(/background(?:-color)?\s*:\s*([^;]+)/i);
+    if (!bg) return null;
+    const rgb = bg[1].match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (rgb) return { r: +rgb[1], g: +rgb[2], b: +rgb[3], a: rgb[4] === undefined ? 1 : +rgb[4] };
+    const hex = bg[1].match(/#([0-9a-f]{6})\b/i);
+    if (hex) {
+      const v = parseInt(hex[1], 16);
+      return { r: (v >> 16) & 255, g: (v >> 8) & 255, b: v & 255, a: 1 };
+    }
+    return null;
+  };
+  const styleOf = (tag: string) => (tag.match(/\sstyle="([^"]*)"/i) || [])[1] || '';
+  let out = html.replace(/<span\b[^>]*\sstyle="[^"]*"[^>]*>/gi, (tag) => {
+    const c = colorOf(styleOf(tag));
+    if (c && c.a > 0.3 && c.r > 180 && c.g > 140 && c.b < 120) return addClassToTag(tag, 'wx-hl');
+    return tag;
+  });
+  out = out.replace(/<(section|div|p)\b[^>]*\sstyle="[^"]*"[^>]*>/gi, (tag) => {
+    const c = colorOf(styleOf(tag));
+    if (!c || c.a === 0) return tag;
+    const lum = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+    // 纯白底(>0.97)不标: 有些是整篇内容的白底 wrapper,标了会把全文包进一个大灰盒
+    if (c.a <= 0.15 || (lum > 0.85 && lum < 0.97)) return addClassToTag(tag, 'wx-box');
+    return tag;
+  });
+  return out;
+}
+
+/**
+ * 微信装饰图常靠祖先 section 的 width:Npx 限宽(img 自身只写 width:100%,
+ * parseWechatImgDisplayWidth 识别不了)——实测星标 GIF 容器 50px、自然宽 500px,
+ * 丢了这个值渲染大 10 倍。单次扫描 tag 流维护容器宽度栈,
+ * 记录每张 img 最近祖先的 px 宽度(>680px 的容器无约束意义,忽略)。
+ */
+export function computeWechatContainerWidths(html: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const stack: (number | null)[] = [];
+  const re = /<(section|div)\b([^>]*)>|<\/(?:section|div)>|<img\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    if (m[0].startsWith('</')) { stack.pop(); continue; }
+    if (m[1]) {
+      const w = m[2].match(/(?:^|[\s;"'])width\s*:\s*(\d+(?:\.\d+)?)px/i);
+      stack.push(w ? parseFloat(w[1]) : null);
+      continue;
+    }
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const w = stack[i];
+      if (w && w > 0 && w <= 680) { map.set(m.index, Math.round(w)); break; }
+    }
+  }
+  return map;
+}
+
+/** 清洗编辑器垃圾属性(体积虚胖约三成)。必须在 transformWechatCodeBlocks 之后跑——代码块识别靠 <span leaf="">。 */
+export function stripWechatJunkAttrs(html: string): string {
+  return html.replace(
+    /\s(?:mpa-font-style|data-mpa-action-id|data-pm-slice|data-aistatus|data-imgfileid|data-tool|data-website|data-source|data-pm-annotation|leaf|nodeleaf|textstyle)="[^"]*"/gi,
+    ''
+  );
+}
+
+/** 「本文目录」后的第一个 ul 标记 wx-toc(渲染端小字号弱化,还原目录的次要感)。 */
+export function markWechatTocList(html: string): string {
+  const m = /本文目录[\s\S]{0,200}?<\/(?:p|section)>/.exec(html);
+  if (!m) return html;
+  const from = m.index + m[0].length;
+  const ulIdx = html.indexOf('<ul', from);
+  if (ulIdx < 0 || ulIdx - from > 400) return html;
+  const end = html.indexOf('>', ulIdx);
+  if (end < 0) return html;
+  return html.slice(0, ulIdx) + addClassToTag(html.slice(ulIdx, end + 1), 'wx-toc') + html.slice(end + 1);
+}
+
 /**
  * 秀米等编辑器产出的微信文章把 <section style="padding: 0px 16px"> 逐级嵌套
  * (实测单篇 453 个 section、最深 65 层,44 层带 16px 横向 padding),脱离微信 CSS
- * 后文本被逐层挤压——实测段落渲染宽度从 286px 一路掉到 66px。微信内联样式全是
- * 展示性的,渲染应交给本站 CSS。这里:
- *   1. 删零宽占位 svg(viewbox="0 0 1 1",秀米垂直节奏占位,剥样式后会显成 300×150 灰盒)
+ * 后文本被逐层挤压——实测段落渲染宽度从 286px 一路掉到 66px。
+ *   1. 删零宽占位 svg(viewbox="0 0 1 1",秀米垂直节奏占位——剥样式后会显成 300×150 灰盒)
  *   2. 删 <mp-common-profile> 关注卡片(自定义元素,脱离微信环境渲染为空白块)
- *   3. 剥掉 section/div/p 的整条 style(保留 display:none——微信用它藏模板噪音,
- *      剥掉会让隐藏元素全部显形)
+ *   3. section/div/p 的 style 按白名单保留: display:none(微信用它藏模板噪音)、
+ *      text-align:center/right、纵向 margin(≤60px,节奏);其余整条剥掉——
+ *      挤压正文的病根是逐级嵌套的横向 padding/margin 和固定 px width。
+ *      背景色不在这里处理: 更早已被全局剥除,浅色底块由 markWechatHighlightsAndBoxes
+ *      提前转成 wx-box class(class 不在本函数剥除范围)。
  * 注意: 必须在 transformWechatCodeBlocks 之后跑(新式代码块靠 section style 识别);
  * span/a 的内联样式保留(实测无布局属性,是下划线/加粗等文本级强调)。
  * 存量文章修复: scripts/repair-wechat-layout.ts 复用本函数。
@@ -2016,8 +2108,23 @@ export function sanitizeWechatLayout(html: string): string {
   out = out.replace(
     /<(section|div|p)\b([^>]*?)\sstyle="([^"]*)"([^>]*)>/gi,
     (_m: string, tag: string, before: string, style: string, after: string) => {
-      if (/display\s*:\s*none/i.test(style)) return `<${tag}${before}${after} style="display:none">`;
-      return `<${tag}${before}${after}>`;
+      const kept: string[] = [];
+      if (/display\s*:\s*none/i.test(style)) kept.push('display:none');
+      const align = style.match(/(?:^|;)\s*text-align\s*:\s*(center|right)\b/i);
+      if (align) kept.push(`text-align:${align[1].toLowerCase()}`);
+      let mt = style.match(/(?:^|;)\s*margin-top\s*:\s*([\d.]+)px/i)?.[1];
+      let mb = style.match(/(?:^|;)\s*margin-bottom\s*:\s*([\d.]+)px/i)?.[1];
+      if (!mt && !mb) {
+        const short = style.match(/(?:^|;)\s*margin\s*:\s*([\d.]+)px\s+[\d.]+px(?:\s+([\d.]+)px)?/i);
+        if (short) { mt = short[1]; mb = short[2] ?? short[1]; }
+      }
+      for (const [prop, raw] of [['margin-top', mt], ['margin-bottom', mb]] as const) {
+        if (!raw) continue;
+        const px = Math.min(parseFloat(raw), 60);
+        if (px > 0) kept.push(`${prop}:${px}px`);
+      }
+      const styleAttr = kept.length ? ` style="${kept.join(';')}"` : '';
+      return `<${tag}${before}${after}${styleAttr}>`;
     }
   );
   return out;
@@ -2203,6 +2310,10 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   // Without WeChat CSS those empty <li>s render as disc dots and lines collapse.
   contentHtml = normalizeWechatCodeSnippets(contentHtml);
 
+  // 背景色语义抢救: 饱和黄底 span→wx-hl、浅色底块→wx-box(必须在下面全局剥
+  // background 之前跑,否则色值没了就再无法识别)
+  contentHtml = markWechatHighlightsAndBoxes(contentHtml);
+
   // Strip inline font-size from WeChat content (overrides CSS).
   // font-size values are plain numbers/units — safe to strip with simple regex.
   // font-family is deliberately NOT stripped: font names often contain quotes
@@ -2231,10 +2342,17 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
     /\s+data-colwidth="[^"]*"/gi,
     ''
   );
-  // Convert WeChat heading tags to <p> (authors often misuse h1-h4 for body text styling)
-  contentHtml = contentHtml.replace(/<\/?h[1-4][^>]*>/gi, (tag: string) => {
-    if (tag.startsWith('</')) return '</p>';
-    return '<p>';
+  // h1-h4 不再无条件降级为 p: 真正的章节标题(mdnice 编辑器标题 / 短且无句读符号)
+  // 保留为 h2-h4——渲染器有完整标题样式,全降级会把长文章节层次抹平;
+  // 只有包着大段正文的 h 标签(作者拿标题标签当正文样式)才转 p。
+  contentHtml = contentHtml.replace(/<(h[1-4])\b[^>]*>[\s\S]*?<\/\1>/gi, (full: string, tag: string) => {
+    const inner = full.replace(/^<h[1-4]\b[^>]*>/i, '').replace(/<\/h[1-4]>$/i, '');
+    const plain = inner.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
+    const looksHeading = /data-tool="mdnice/i.test(full)
+      || (plain.length > 0 && plain.length <= 40 && !/[。！？!?；;]/.test(plain));
+    if (!looksHeading) return `<p>${inner}</p>`;
+    const level = tag.toLowerCase() === 'h1' ? 2 : tag.charAt(1); // h1 降为 h2,不与文章大标题撞级
+    return `<h${level}>${inner}</h${level}>`;
   });
   // Clean up double semicolons from stripped properties
   contentHtml = contentHtml.replace(/;;/g, ';');
@@ -2245,16 +2363,27 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
   // Extract images from data-src, replace with [IMG:N] markers
   const photos: TweetPhoto[] = [];
   let text = contentHtml;
-  text = text.replace(/<img[^>]*data-src="([^"]+)"[^>]*>/g, (match, dataSrc) => {
-    photos.push({ url: dataSrc, width: 0, height: 0, displayWidth: parseWechatImgDisplayWidth(match) });
+  // 装饰图兜底: img 自身无 px 宽度时取最近祖先容器的 px 宽度(星标 GIF 这类)
+  const containerWidths = computeWechatContainerWidths(text);
+  const withContainerWidth = (match: string, offset: number): number => {
+    const own = parseWechatImgDisplayWidth(match);
+    if (own) return own;
+    const cw = containerWidths.get(offset) || 0;
+    if (!cw) return 0;
+    const natural = match.match(/\bdata-w="(\d+)"/i);
+    if (natural && cw >= parseInt(natural[1], 10)) return 0; // 防上采样
+    return cw;
+  };
+  text = text.replace(/<img[^>]*data-src="([^"]+)"[^>]*>/g, (match, dataSrc, offset) => {
+    photos.push({ url: dataSrc, width: 0, height: 0, displayWidth: withContainerWidth(match, offset) });
     return `[IMG:${photos.length - 1}]`;
   });
   // Also handle lazy-loaded src (fallback)
-  text = text.replace(/<img[^>]*src="([^"]+)"[^>]*>/g, (match, src) => {
+  text = text.replace(/<img[^>]*src="([^"]+)"[^>]*>/g, (match, src, offset) => {
     if (src.startsWith('data:') || src.startsWith('//')) return match;
     const existing = photos.findIndex(p => p.url === src);
     if (existing >= 0) return `[IMG:${existing}]`;
-    photos.push({ url: src, width: 0, height: 0, displayWidth: parseWechatImgDisplayWidth(match) });
+    photos.push({ url: src, width: 0, height: 0, displayWidth: withContainerWidth(match, offset) });
     return `[IMG:${photos.length - 1}]`;
   });
 
@@ -2325,6 +2454,10 @@ export async function fetchWechatArticle(url: string): Promise<FetchedTweet> {
 
   // 剥掉秀米/微信编辑器残留的嵌套 section 布局样式(逐层 padding 把文本挤成窄栏)
   text = sanitizeWechatLayout(text);
+
+  // 清洗编辑器垃圾属性(代码块识别之后,见函数注释) + 目录列表小字号标记
+  text = stripWechatJunkAttrs(text);
+  text = markWechatTocList(text);
 
   const id = extractWechatId(url);
 

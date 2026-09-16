@@ -94,12 +94,17 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **重存改名坑**: fileName = `作者_<id>.html`，作者修正后重存会生成**新文件**而非原地更新（saveTweetInternal 的按 URL 复用有 `startsWith(baseName+'_')` 门），旧文件要手动 `/api/delete`——**id 必须带 .html 后缀**（直接当文件名用），且 delete 会把 tweetUrl 加 blocked（新条目已存在，无影响）
 - **空正文防御**: 正文+图片+视频全空 → fetchWechatArticle 直接抛错（/api/archive 返回 500 用户可见），不再静默存空文章（历史教训：空文章存进索引用户以为"没抓到"，排查要翻 meta 才发现正文为空）
 
-### 微信排版清洗（秀米嵌套 section 挤压正文）
+### 微信排版清洗（秀米嵌套 section 挤压正文 + mdnice 层次保留）
 
 - **根因**: 秀米等编辑器把 `<section style="padding: 0px 16px">` **逐级嵌套**（实测单篇 453 个 section、最深 65 层、44 层带 16px 横向 padding），脱离微信 CSS 后文本被逐层挤压——段落渲染宽度从 286px 一路掉到 66px（越是文章尾部越窄）。历史 bug：a16z 文（wechat_uH1EcZK4xzYyu6vUpf7OPA）
-- **修法**: `sanitizeWechatLayout()`（fetcher.ts，export，存量脚本复用）在 `transformWechatCodeBlocks` **之后**跑（新式代码块靠 section style 识别，顺序不能反）：① 删零宽占位 svg（`viewbox="0 0 1 1"`，秀米垂直节奏占位——**剥样式后会显成 300×150 灰盒**，必须整个删）② 删 `<mp-common-profile>` 关注卡片（自定义元素脱离微信环境渲染为空白块）③ 剥掉 `section/div/p` 的整条 style，**保留 display:none**（微信用它藏模板噪音，剥掉会全部显形）
+- **修法**: `sanitizeWechatLayout()`（fetcher.ts，export，存量脚本复用）在 `transformWechatCodeBlocks` **之后**跑（新式代码块靠 section style 识别，顺序不能反）：① 删零宽占位 svg（`viewbox="0 0 1 1"`，秀米垂直节奏占位——**剥样式后会显成 300×150 灰盒**，必须整个删）② 删 `<mp-common-profile>` 关注卡片（自定义元素脱离微信环境渲染为空白块）③ `section/div/p` 的 style **白名单化**（2026-09-16 从"剥整条"改来）：只保留 `display:none`（微信藏模板噪音）、`text-align:center/right`、`margin-top/bottom`(≤60px，纵 shorthand 也解析)；其余全剥——挤压的病根是横向 padding/margin 和固定 px width，不是纵 margin
+- **mdnice 精致排版保留**（同批修，图灵 Agent 评测文 `gZKWRqznB8sNBFf69fBIvw` 全 hierarchy 被抹平的教训）:
+  - **h1-h4 不再无条件→p**: mdnice 标题(`data-tool="mdnice编辑器"`)或「≤40 字且无句读符号」保留为 h2-h4(h1 降 h2 防撞大标题)；包大段正文的才转 p。渲染器本来就有 h2/h3 样式，降级成 p 会把长文标题层次全抹掉
+  - **背景色语义抢救**: `markWechatHighlightsAndBoxes()` 必须在全局剥 background **之前**跑——饱和黄/橙底 span(r>180,g>140,b<120)→`wx-hl` class(渲染端亮 rgba(255,200,0,.30)/暗 .22，文字色 inherit)；浅色底 section/div/p(亮度∈(0.85,0.97) 或 rgba 微透明 tint)→`wx-box` class(渲染端 `var(--accent-bg)`+padding+圆角)。**纯白底(>0.97)不标**——有些是整篇 wrapper，标了全文变一个大灰盒；透明 a=0/transparent 也不算
+  - **容器限宽装饰图**: `computeWechatContainerWidths()` 单次扫描维护 section/div width 栈，img 自身无 px 宽度时取最近祖先 px 宽(≤680 才认，同样过 data-w 防上采样)——星标 GIF 容器 50px/自然宽 500px，不兜底会放大 10 倍
+  - **垃圾属性清洗**: `stripWechatJunkAttrs()` 删 `mpa-font-style/data-mpa-action-id/data-pm-slice/leaf/nodeleaf/textstyle/data-tool/data-source` 等(HTML 瘦身约 30%)，**必须在 transformWechatCodeBlocks 之后**(代码块识别靠 `<span leaf="">`)；`markWechatTocList()` 给「本文目录」后第一个 ul 加 `wx-toc`(渲染端 0.88em 弱化)
 - **span/a 不剥**: 实测其内联样式无布局属性，是下划线/加粗等文本级强调
-- **存量修复**: `scripts/repair-wechat-layout.ts`（容器内 `node -r ts-node/register/transpile-only`，只处理 article-content 区域，`.bak-layout` 备份，幂等；渲染模板边界 `<div class="article-content">`/`<div class="article-footer">`，闭合 div 取 footer 前最后一个）
+- **存量修复**: `scripts/repair-wechat-layout.ts`（容器内 `node -r ts-node/register/transpile-only`，只处理 article-content 区域，`.bak-layout` 备份，幂等；渲染模板边界 `<div class="article-content">`/`<div class="article-footer">`，闭合 div 取 footer 前最后一个）。**注意**: 高亮/底盒/容器限宽的信息只在原文 HTML 里，存量文章本地恢复不了，只能重抓（同 repair-wechat-img-width 的教训）
 
 ### 微信代码块处理（新式标题栏 / 旧式 pre）
 

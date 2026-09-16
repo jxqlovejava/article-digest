@@ -455,6 +455,14 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
     .wechat-videosnap-nick { font-size: 14px; font-weight: 600; color: var(--text); margin-bottom: 2px; }
     .wechat-videosnap-desc { font-size: 13px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }
     .wechat-videosnap-type { flex-shrink: 0; align-self: flex-start; padding: 2px 8px; border-radius: 10px; font-size: 11px; color: var(--accent); background: var(--accent-bg); white-space: nowrap; }
+    /* 微信文字高亮(原文饱和黄底 span → wx-hl class;markdown ==xx== 同理)。亮/暗主题各自配色,文字色继承防暗色翻车 */
+    .article-content mark, .article-content .wx-hl { background-color: rgba(255, 200, 0, 0.30); color: inherit; padding: 0 2px; border-radius: 3px; }
+    [data-theme="dark"] .article-content mark, [data-theme="dark"] .article-content .wx-hl { background-color: rgba(255, 200, 0, 0.22); }
+    /* 微信浅色底块(速读/引用盒,原文浅灰底 → wx-box class):亮主题灰底,暗主题取站点灰 */
+    .article-content .wx-box { background: var(--accent-bg); padding: 14px 16px; border-radius: 10px; margin: 14px 0; }
+    .article-content .wx-box > p:last-child, .article-content .wx-box > section:last-child > p:last-child { margin-bottom: 0; }
+    /* 微信「本文目录」列表:小字号弱化,还原原文目录的次要感 */
+    .article-content ul.wx-toc { font-size: 0.88em; color: var(--text-secondary); }
     [data-theme="dark"] .tweet-inline-img,
     [data-theme="dark"] .header-img { opacity: 0.96; }
     .article-footer { margin-top: 32px; padding: 0 20px; border-top: none; display: flex; justify-content: space-between; align-items: center; }
