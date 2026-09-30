@@ -240,6 +240,10 @@ async function main() {
     if (!fs.existsSync(p + '.bak-trans')) {
       fs.copyFileSync(p, p + '.bak-trans');
     }
+    // HTML 写入成功后的收尾步骤(搜索索引/embedding)失败绝不能回滚文件——
+    // 否则已翻译成果被英文备份覆盖:meta 已写中文、正文退回英文,且这类文章
+    // 多无 .orig.md,补偿扫描发现不了(180 篇 meta-中文/正文-英文事故根因)
+    let htmlWritten = false;
     try {
       // 1. 标题 (纯文本翻译)
       const oldTitle = stripTags(html.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/)?.[1] || '');
@@ -282,28 +286,38 @@ async function main() {
       const newInner = joinSegs(segs);
       html = html.substring(0, c.start) + newInner + html.substring(c.end);
       fs.writeFileSync(p, html, 'utf-8');
+      htmlWritten = true;
 
-      // 3. meta + 搜索索引
+      // 3. meta + 搜索索引(索引失败不致命,绝不能让翻译成果被回滚)
       const entry: any = metaMap.get(file);
       const newPlain = stripTags(newInner);
       if (entry) {
         entry.title = newTitle;
         entry.contentKey = newPlain.substring(0, 200);
       }
-      insertSearchArticle({
-        fileName: file,
-        title: newTitle,
-        author: entry?.author || '',
-        authorHandle: entry?.authorHandle || '',
-        body: newPlain,
-      });
+      try {
+        insertSearchArticle({
+          fileName: file,
+          title: newTitle,
+          author: entry?.author || '',
+          authorHandle: entry?.authorHandle || '',
+          body: newPlain,
+        });
+      } catch (idxErr) {
+        console.error(`[→zh] search index fail ${file}(译文已保留,可重跑 reindex-translated): ${idxErr instanceof Error ? idxErr.message : idxErr}`);
+      }
       generateEmbedding(file, `${newTitle}\n${entry?.author || ''}\n${newPlain}`).catch(() => {});
       done++;
       console.log(`[→zh] ${file} | ${textItems.length} texts | ${oldTitle.substring(0, 35)} → ${newTitle.substring(0, 35)}`);
     } catch (err) {
       failed++;
-      console.error(`[→zh] FAIL ${file}: ${err instanceof Error ? err.message : err}(已从备份恢复)`);
-      fs.copyFileSync(p + '.bak-trans', p);
+      if (htmlWritten) {
+        // 译文已落盘,只日志不回滚
+        console.error(`[→zh] POST-WRITE FAIL ${file}(译文已保留): ${err instanceof Error ? err.message : err}`);
+      } else {
+        console.error(`[→zh] FAIL ${file}: ${err instanceof Error ? err.message : err}(已从备份恢复)`);
+        fs.copyFileSync(p + '.bak-trans', p);
+      }
     }
   };
 

@@ -40,6 +40,14 @@ describe('isNonChinese', () => {
     assert.ok(!isNonChinese('比中转站更赚钱的生意：AI 培训'));
   });
 
+  it('detects arabic/hebrew/thai as non-chinese', () => {
+    // 非拉丁文字也是外文;历史 bug:纯阿拉伯语推文 kana/hangul/latin/han 全 0
+    // → nonHan<6 → 误判"中文"跳过翻译(EngMoElgaraihy 4 篇阿拉伯语文章漏翻)
+    assert.ok(isNonChinese('بروفيسور في جامعة ستانفورد يحول 100 ألف دولار إلى 7 ملايين دولار'));
+    assert.ok(isNonChinese('שלום עולם, זהו טקסט בעברית לבדיקה'));
+    assert.ok(isNonChinese('สวัสดีครับ นี่คือข้อความภาษาไทยสำหรับทดสอบ'));
+  });
+
   it('detects fancy unicode (mathematical bold) english as non-chinese', () => {
     // X 用户爱用花式字体;历史 bug:数学粗体不落 latin 计数 -> 误判中文跳过翻译
     // (Axel_bitblaze69_2037978621684621428 标题没翻)

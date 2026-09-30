@@ -3789,8 +3789,8 @@ export function isArticleUntranslated(html: string): boolean {
 }
 
 /**
- * 翻译补偿扫描:兜底异步翻译失败导致的漏翻。
- * 遍历有 .orig.md 备份(原为外文)但正文仍为外文的文章,逐个调 translateArticleContent 补翻。
+ * 翻译补偿扫描:兜底异步翻译失败/历史回滚事故导致的漏翻。
+ * 遍历全部文章,正文仍为外文(isArticleUntranslated)的逐个调 translateArticleContent 补翻。
  * 启动延迟 + 定时调用;并发受限,单篇失败不影响其他文章。
  */
 export async function scanUntranslatedArticles(): Promise<{ scanned: number; translated: number }> {
@@ -3801,8 +3801,8 @@ export async function scanUntranslatedArticles(): Promise<{ scanned: number; tra
   const files = fs.readdirSync(ARTICLES_DIR).filter(f => f.endsWith('.html'));
   const candidates: string[] = [];
   for (const f of files) {
-    const origPath = path.join(ARTICLES_DIR, f.replace(/\.html$/, '.orig.md'));
-    if (!fs.existsSync(origPath)) continue; // 无 .orig.md = 原本非外文,跳过
+    // 直接以正文是否仍为外文为准,不要求 .orig.md——该备份机制晚于早期文章,
+    // 无备份的外文老文(如 180 篇被批量脚本回滚事故波及的)会永远漏检
     try {
       const html = fs.readFileSync(path.join(ARTICLES_DIR, f), 'utf-8');
       if (isArticleUntranslated(html)) candidates.push(f);

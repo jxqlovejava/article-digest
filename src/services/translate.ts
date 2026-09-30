@@ -40,21 +40,24 @@ function glossaryHitsFor(text: string): string {
   return hits.map(t => `- ${t.source} → ${t.target}`).join('\n');
 }
 
-/** 泛语种非中文检测:假名(日)/谚文(韩)/拉丁(英西法德…)主导即非中文;汉字占比高即中文 */
+/** 泛语种非中文检测:假名(日)/谚文(韩)/拉丁(英西法德…)/阿拉伯文等一切非汉字字母主导即非中文;汉字占比高即中文 */
 export function isNonChinese(text: string): boolean {
   // NFKC 归一化后计数:X 用户爱用花式 Unicode(𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 数学粗体 U+1D400-1D7FF、
-  // 全角字母),这些字符不落 latin 计数 -> 全花式英文被误判"中文"跳过翻译
+  // 全角字母),这些字符不落字母计数 -> 全花式英文被误判"中文"跳过翻译
   // (Axel_bitblaze69_2037978621684621428 标题/正文块都漏翻)。归一化只用于
   // 检测,不改原文显示。
   const s = text.normalize('NFKC');
   const kana = (s.match(/[぀-ゟ゠-ヿ]/g) || []).length;
   const hangul = (s.match(/[가-힯]/g) || []).length;
   const han = (s.match(/[一-鿿]/g) || []).length;
-  const latin = (s.match(/[A-Za-zÀ-ɏḀ-ỿа-яА-Я]/g) || []).length;
-  const nonHan = kana + hangul + latin;
+  // nonHan 用 \p{L}(全部 Unicode 字母)减汉字:阿拉伯文/希伯来文/泰文/天城文等
+  // 非拉丁文字也算外文。旧实现只数假名+谚文+拉丁,纯阿拉伯语推文四项全 0
+  // → nonHan<6 → 误判"中文"跳过翻译(EngMoElgaraihy 4 篇阿拉伯语文章全漏翻)
+  const letters = (s.match(/\p{L}/gu) || []).length;
+  const nonHan = letters - han;
   if (nonHan < 6) return false;                     // 极短/几乎没文字,不翻(避免误判符号行)
   if (kana + hangul >= 5 && kana + hangul > han * 0.15) return true;  // 日/韩
-  return han < nonHan * 0.2;                        // 拉丁等主导且汉字 <20%
+  return han < nonHan * 0.2;                        // 其他文字主导且汉字 <20%
 }
 
 /** 按空行块切分,每批 ≤ maxChars(不切断段落) */
