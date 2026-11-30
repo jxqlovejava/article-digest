@@ -3488,7 +3488,10 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
   // 统一触发外文翻译:无论主推文、嵌入推文(hidden 子文章)还是网页,
   // 只要原文非中文就异步翻译。此前 auto-archive 直接调 saveTweetInternal
   // 绕过了 server.ts 的翻译触发,导致隐藏子文章保持英文(历史 bug)。
-  if (tweet.sourceType !== 'wechat' && isNonChinese(tweet.text.replace(/<[^>]+>/g, ''))) {
+  // 标题独立检测:双语推文(中文引子+外文原文)正文占比判"中文",但标题可能纯
+  // 外文——不触发翻译则标题永不中文化(jexchan_2122499763778335098 标题漏翻 bug)
+  if (tweet.sourceType !== 'wechat'
+    && (isNonChinese(tweet.text.replace(/<[^>]+>/g, '')) || isNonChinese(metaEntry.title))) {
     translateArticleContent(htmlFileName).catch(err =>
       console.error(`[async-translate] ${htmlFileName}:`, err instanceof Error ? err.message : err));
   }
@@ -3557,14 +3560,22 @@ export async function translateArticleContent(htmlFileName: string): Promise<voi
 
   // 检查原文是否非中文
   const origPath = p.replace(/\.html$/, '.orig.md');
+  const rawHtml = fs.readFileSync(p, 'utf-8');
   let checkText: string;
   if (fs.existsSync(origPath)) {
     checkText = fs.readFileSync(origPath, 'utf-8');
   } else {
-    checkText = fs.readFileSync(p, 'utf-8').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+    checkText = rawHtml.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
   }
-  if (!isNonChinese(checkText)) return;
-  console.log(`[async-translate] starting ${htmlFileName}`);
+  const stripTags = (s: string) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const origTitle = (rawHtml.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/) || [])[1] || '';
+  // 正文/标题解耦门控:双语推文(中文引子+外文原文,如"以下是原文:...")整体占比
+  // 判为"中文",旧实现在此直接 return,标题翻译路径永远走不到
+  // (jexchan_2122499763778335098 标题漏翻 bug)。标题非中文时仍要走标题翻译。
+  const bodyNonChinese = isNonChinese(checkText);
+  const titleNonChinese = isNonChinese(stripTags(origTitle));
+  if (!bodyNonChinese && !titleNonChinese) return;
+  if (bodyNonChinese) console.log(`[async-translate] starting ${htmlFileName}`);
 
   // ---- tag-split helper (same as translate-foreign-articles.ts) ----
   type Seg = { tag: true; raw: string } | { tag: false; raw: string; trans?: string };
@@ -3614,19 +3625,23 @@ type TextSeg = Extract<Seg, { tag: false }>;
   const dec = (s: string) => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
   const enc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-  // ---- 1. 读 HTML, 提取原标题 和 article-content ----
-  let html = fs.readFileSync(p, 'utf-8');
-  const origTitle = (html.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/) || [])[1] || '';
-  const cm = /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/.exec(html);
-  if (!cm) { console.log(`[async-translate] ${htmlFileName} no content div`); return; }
+  // ---- 1. 读 HTML, 定位 article-content(仅正文非中文时) ----
+  let html = rawHtml;
+  const cm = bodyNonChinese
+    ? /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/.exec(html)
+    : null;
+  if (bodyNonChinese && !cm) {
+    console.log(`[async-translate] ${htmlFileName} no content div`);
+    if (!titleNonChinese) return;
+  }
 
-  const contentOpen = cm[1];
-  const innerOrig = cm[2];
-  const contentClose = cm[3];
-  const innerStart = cm.index + contentOpen.length;
+  const contentOpen = cm ? cm[1] : '';
+  const innerOrig = cm ? cm[2] : '';
+  const contentClose = cm ? cm[3] : '';
+  const innerStart = cm ? cm.index + contentOpen.length : -1;
 
   // ---- 2. tag-split: 翻译纯文本段 ----
-  const segs = segHtml(innerOrig);
+  const segs = innerOrig ? segHtml(innerOrig) : [];
   const textItems: { text: string; seg: TextSeg }[] = [];
   for (const s of segs) {
     if (!s.tag) {
@@ -3686,22 +3701,31 @@ type TextSeg = Extract<Seg, { tag: false }>;
     }
   }
 
-  // ---- 3. 拼回 HTML ----
+  // ---- 3. 拼回 HTML(仅正文有翻译时) ----
   const newInner = joinSegs(segs);
-  html = html.substring(0, innerStart) + newInner + html.substring(innerStart + innerOrig.length);
+  if (cm) {
+    html = html.substring(0, innerStart) + newInner + html.substring(innerStart + innerOrig.length);
+  }
 
   // ---- 4. 更新标题(单独翻译原标题,不用正文第一行) ----
-  const stripTags = (s: string) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
   let newTitle = '';
+  let titleAttemptFailed = false;
   if (origTitle && isNonChinese(stripTags(origTitle))) {
     try {
       const titleTrans = await translateMarkdown(stripTags(origTitle));
       if (titleTrans?.translated) {
         // 剥掉 LLM 常在标题前加的 markdown `# ` 标记(历史 bug: 标题变成
         // "# 第一性原理：产品经理的核心技能")
-        newTitle = normalizeTitle(titleTrans.text.split('\n')[0]).substring(0, 80);
+        const t = normalizeTitle(titleTrans.text.split('\n')[0]).substring(0, 80);
+        // 译文必须含汉字才算成功;纯外文品牌名标题 LLM 原样返回时记冷却标记,
+        // 防补偿扫描每 30 分钟对同一标题反复调 LLM(死循环烧 token)
+        if (t && /[一-鿿]/.test(t)) newTitle = t;
+        else titleAttemptFailed = true;
+      } else {
+        titleAttemptFailed = true;
       }
     } catch (e) {
+      titleAttemptFailed = true;
       console.error(`[async-translate] title translate failed: ${e instanceof Error ? e.message : e}`);
     }
   }
@@ -3719,26 +3743,33 @@ type TextSeg = Extract<Seg, { tag: false }>;
   // ---- 5. 更新 meta ----
   const meta = loadMeta();
   const entry = meta.find(m => m.fileName === htmlFileName);
-  if (entry && newTitle) {
-    entry.title = newTitle;
-    entry.contentKey = stripTags(newInner).substring(0, 200);
+  const titleChanged = !!newTitle && newTitle !== stripTags(origTitle);
+  if (entry && (newTitle || titleAttemptFailed)) {
+    if (newTitle) entry.title = newTitle;
+    // contentKey 只在正文被翻译时重写;标题-only 场景不动(原值来自 tweet.text)
+    if (cm) entry.contentKey = stripTags(newInner).substring(0, 200);
+    if (titleAttemptFailed) entry.titleTranslateAttemptedAt = Math.floor(Date.now() / 1000);
     saveMeta(meta);
   }
 
   await rebuildIndex();
 
   // 翻译后回写搜索索引:标题/正文已是中文,旧 FTS 仍是翻译前的外文,导致中文搜不到
-  try {
-    const bodyText = normalizeScrapedText(stripTags(newInner));
-    insertSearchArticle({
-      fileName: htmlFileName,
-      title: newTitle || origTitle,
-      author: entry?.author || '',
-      authorHandle: entry?.authorHandle || '',
-      body: bodyText,
-    });
-  } catch (err) {
-    console.error('[async-translate] search re-index failed:', err instanceof Error ? err.message : err);
+  if (cm || titleChanged) {
+    try {
+      const bodyInner = cm ? newInner
+        : (/((?:<div class="article-content">)[\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/.exec(html) || [])[1] || '';
+      const bodyText = normalizeScrapedText(stripTags(bodyInner));
+      insertSearchArticle({
+        fileName: htmlFileName,
+        title: newTitle || origTitle,
+        author: entry?.author || '',
+        authorHandle: entry?.authorHandle || '',
+        body: bodyText,
+      });
+    } catch (err) {
+      console.error('[async-translate] search re-index failed:', err instanceof Error ? err.message : err);
+    }
   }
 
   // ---- 6. 自动发现新术语,补充到术语表 ----
@@ -3786,10 +3817,27 @@ type TextSeg = Extract<Seg, { tag: false }>;
   }
 
   // 翻译完成 → 基于中文正文 force 重新生成摘要(外文文章保存时跳过,等此刻)
-  generateArticleSummary(htmlFileName, { force: true }).catch(err =>
-    console.error(`[async-translate] summary regen failed: ${err instanceof Error ? err.message : err}`));
+  // 标题-only 场景不重生成:摘要在保存时已按中文引子生成过
+  if (cm) {
+    generateArticleSummary(htmlFileName, { force: true }).then(summary => {
+      // 翻译完成 → 摘要按中文正文重生成 → force 重指派主题(旧指派 move 语义自动摘除)
+      if (summary) {
+        assignArticleTopics(htmlFileName, { force: true }).catch(err =>
+          console.error(`[async-translate] topic assign failed: ${err instanceof Error ? err.message : err}`));
+      }
+    }).catch(err =>
+      console.error(`[async-translate] summary regen failed: ${err instanceof Error ? err.message : err}`));
 
-  console.log(`[async-translate] ${htmlFileName} → zh`);
+    console.log(`[async-translate] ${htmlFileName} → zh`);
+  } else if (titleChanged) {
+    console.log(`[async-translate] ${htmlFileName} title → zh: ${newTitle}`);
+  }
+}
+
+/** 提取文章 h1 标题纯文本(标题独立翻译检测用,补偿扫描/翻译管道共用) */
+export function extractArticleTitleText(html: string): string {
+  const m = (html.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/) || [])[1] || '';
+  return m.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
 }
 
 /** 判定文章正文是否仍为外文(未翻译)——供补偿扫描探测 */
@@ -3815,13 +3863,25 @@ export async function scanUntranslatedArticles(): Promise<{ scanned: number; tra
   if (!llmEnabled) return { scanned: 0, translated: 0 };
 
   const files = fs.readdirSync(ARTICLES_DIR).filter(f => f.endsWith('.html'));
+  const metaAll = loadMeta();
   const candidates: string[] = [];
   for (const f of files) {
     // 直接以正文是否仍为外文为准,不要求 .orig.md——该备份机制晚于早期文章,
     // 无备份的外文老文(如 180 篇被批量脚本回滚事故波及的)会永远漏检
     try {
       const html = fs.readFileSync(path.join(ARTICLES_DIR, f), 'utf-8');
-      if (isArticleUntranslated(html)) candidates.push(f);
+      if (isArticleUntranslated(html)) { candidates.push(f); continue; }
+      // 标题兜底:双语文章(中文引子+外文原文)正文判"中文"、保存触发也不命中,
+      // 标题若仍是外文在这里补翻。24h 冷却(translateArticleContent 记
+      // titleTranslateAttemptedAt)防不可译纯外文标题每轮扫描空烧 LLM。
+      // 与保存触发同政策:wechat 源不参与翻译链路
+      if (isNonChinese(extractArticleTitleText(html))) {
+        const mEntry = metaAll.find(x => x.fileName === f);
+        if (mEntry?.sourceType !== 'wechat') {
+          const attemptedAt = (mEntry?.titleTranslateAttemptedAt || 0) * 1000;
+          if (!attemptedAt || Date.now() - attemptedAt > 24 * 3600 * 1000) candidates.push(f);
+        }
+      }
     } catch { /* skip unreadable */ }
   }
   if (candidates.length === 0) return { scanned: 0, translated: 0 };
@@ -3835,7 +3895,7 @@ export async function scanUntranslatedArticles(): Promise<{ scanned: number; tra
       try {
         await translateArticleContent(f);
         const html = fs.readFileSync(path.join(ARTICLES_DIR, f), 'utf-8');
-        if (isArticleUntranslated(html)) {
+        if (isArticleUntranslated(html) || isNonChinese(extractArticleTitleText(html))) {
           console.log(`[comp-scan] no change: ${f}`);
         } else {
           translated++;

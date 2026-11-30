@@ -44,6 +44,7 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **花体输入直接喂 LLM 不可靠**: 输出会保留花体样式、短标题甚至触发提示词结构回显（整段【原文】…【初翻】…【评审意见】…当译文返回）。修法: `translateMarkdown()` 入口 `text.normalize('NFKC')` 后再翻（译文普通字体，原文 `.orig.md` 备份保留）+ `SCAFFOLD_RE` 校验 draft/revise 输出含脚手架标记即回退
 - **多遍流水线**（学 baoyu-translate refined 模式）: 初翻(draft)→评审(critique,只诊断)→精修(revise)；评审输出「无问题」则跳过硬修；任一步失败回退上一稿/原文。Prompt 在 `prompts/translate/*.md`（提示词即代码，改完重跑生效）
 - **术语表**: `data/glossary.json`——命中注入（只注入本文出现的条目），**手编不会被覆盖**；改术语后重跑单篇 `ONLY=<file> npm run translate:foreign`
+- **双语推文标题漏翻**: 「中文引子+外文原文（以下是原文:…）」汉字占比 >20% 被 `isNonChinese` 判"中文文章"，正文单一门控使保存触发/补偿扫描全跳过，标题永远英文（jexchan_2122499763778335098）。修法: `translateArticleContent` 正文/标题解耦双检测，标题非中文走 title-only 路径（只翻 h1/<title>/meta.title+FTS 回写，不动 contentKey/摘要/术语）；`saveTweetInternal` 触发条件加 `|| isNonChinese(metaEntry.title)`；`scanUntranslatedArticles` 加标题兜底（wechat 排除）。标题译文**必须含汉字才接受**，纯外文品牌名标题 LLM 原样返回时记 `meta.titleTranslateAttemptedAt` 24h 冷却，防不可译标题每轮扫描空烧 LLM
 - **新文章**: `saveTweet` 渲染前 `translateMarkdown()`，原文备份 `data/articles/<base>.orig.md`
 - **存量**: `docker exec <app容器> npm run translate:foreign`（HTML block 层翻译，`.bak-trans` 备份，meta/FTS 同步，可断点重跑，3 并发）
 - **陷阱**: 输入无编号时 LLM 会自发给输出加【1】标记——`stripMarker` 统一剥除，改动翻译输出格式时注意回归
