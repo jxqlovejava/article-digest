@@ -255,10 +255,11 @@ export function createServer(): express.Express {
     try {
       const meta = loadMeta();
       const blockedUrls = loadBlockedUrls();
-      const knownUrls = new Set(meta.map(m => m.tweetUrl || ''));
+      // 隐藏子文章不算已完成顶层同步；之后点赞/收藏时要重新保存为可见文章。
+      const knownUrls = new Set(meta.filter(m => !m.hidden).map(m => m.tweetUrl || ''));
       const [bookmarkUrls, likeUrls] = await Promise.all([
         fetchBookmarks(100, 10),
-        fetchLikes(10),
+        fetchLikes(100),
       ]);
       const allUrls = [...new Set([...bookmarkUrls, ...likeUrls])].filter(u => !blockedUrls.has(u));
       let added = 0;
@@ -309,12 +310,13 @@ export function createServer(): express.Express {
     try {
       const meta = loadMeta();
       const blockedUrls = loadBlockedUrls();
-      const knownUrls = new Set(meta.map(m => m.tweetUrl || ''));
+      // 隐藏子文章不算已完成顶层同步；之后点赞/收藏时要重新保存为可见文章。
+      const knownUrls = new Set(meta.filter(m => !m.hidden).map(m => m.tweetUrl || ''));
       // Merge bookmarks + likes, dedup, skip blocked
       // fetchBookmarks 分页翻取全部书签(默认 100/页 × 5 页),避免只取前 20 导致排名靠后的书签永不同步
       const [bookmarkUrls, likeUrls] = await Promise.all([
         fetchBookmarks(100, 10),
-        fetchLikes(10),
+        fetchLikes(100),
       ]);
       const allUrls = [...new Set([...bookmarkUrls, ...likeUrls])].filter(u => !blockedUrls.has(u));
       for (const url of allUrls) {

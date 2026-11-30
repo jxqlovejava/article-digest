@@ -57,6 +57,9 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **卡死根因**: 单条推文保存卡住（大视频经代理慢速涓流，60s 无数据超时被持续重置但不完成）→ `syncing` 永远 true → **之后所有同步全漏**。修法: 每条 `withTimeout(fetchTweet,60s)+withTimeout(saveTweet,120s)`，超时只跳过该条;`downloadOnce` 加 5min 总时长硬上限(涓流也顶不住,外层 Range 续传下一轮接着下)
 - **thumbnail_url 是对象**: fxTwitter 偶尔把视频封面返回成 `{original_img_url,...}` 对象 → `escapeHtml` 收到对象崩 `text.replace is not a function`(整篇保存失败)。修法: fetcher `toThumbnailUrl()` 兼容字符串/对象 + renderer `escapeHtml` 防御性 String() 强转
 - **验证**: 缺漏书签修复后自动归档(每次 5min 轮询重试,超时跳过不阻塞)
+- **书签全漏先查代理链路，不是代码**: `fetchBookmarks`/`fetchLikes` 每轮全报 `Client network socket disconnected`/`ECONNRESET` → mihomo 节点/订阅失效。诊断三连: ①`curl -x 127.0.0.1:7890 -o /dev/null -w '%{http_code}' https://x.com`(000/35=挂) ②`curl :9090/group/🚀%20Auto/delay`(全超时=节点全死) ③`journalctl -u mihomo | grep Provider`(pull error EOF=订阅域名失效/CF 验证页)。**换订阅**: `sed -i 's#<旧订阅URL>#<新>#' config.yaml` + `curl -X PUT :9090/configs -d '{"path":"...config.yaml"}'` 热重载；**时效短的订阅链接拿到立即执行**；恢复后 5min 轮询自动补最新 100 条书签
+- **隐藏子文章不算已同步**: 主推文里引用/嵌入的推文会存成 `hidden` 子文章（不进索引/列表）。旧 `knownUrls` 把 hidden 也算"已知" → 用户后来真点赞/收藏同一篇时同步直接跳过，永远恢复不了可见。修法: server.ts 两处（`/api/sync-bookmarks` + `syncLoop`）`knownUrls` 只取 `!m.hidden`；`fetchLikes(10)` → `fetchLikes(100)`（10 条窗口太窄，点赞稍多就捞不到）；renderer.ts `saveTweetInternal` 的 hidden 写 `hidden || undefined`——**不再继承 `existing.hidden`**，顶层保存即用户主动收藏必须恢复可见（只有 auto-archive 嵌入子文章显式传 `hidden=true` 才保持隐藏）
+- **验证**: `src/services/sync-visibility.test.ts`（起真 Express + stub fetcher/LLM，断言 `added=1`、meta `!hidden`、进可见列表、FTS 可搜）
 
 ### 作者评论区内容合并（正文未完结 → 合并作者自回帖）
 

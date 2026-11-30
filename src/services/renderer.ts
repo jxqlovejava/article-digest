@@ -3443,7 +3443,8 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     pinned: existing ? existing.pinned : false,
     pinnedAt: existing ? existing.pinnedAt : undefined,
     unread: existing ? existing.unread : true,
-    hidden: existing ? existing.hidden : (hidden || undefined),
+    // 顶层保存始终恢复可见；只有自动归档嵌入子文章时才保持隐藏。
+    hidden: hidden || undefined,
     likes: tweet.likes,
     retweets: tweet.retweets,
     replies: tweet.replies,
