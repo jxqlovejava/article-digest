@@ -787,6 +787,45 @@ function isAvatarUrl(url: string, authorAvatarUrl?: string): boolean {
   return false;
 }
 
+/** X 未登录壳/404 壳页面的 <title> 固定文案（已剥品牌后缀与「| 404」装饰、转小写后比对）。
+ *  这些都是 X 自己的 UI 字符串，不是文章内容，见到就必须回退正文标题/deriveTitle。 */
+const X_PAGE_SHELL_TITLES = new Set([
+  'log in or sign up', 'log in or sign up for', 'sign in or sign up', 'sign in or sign up for',
+  'log in', 'sign in', 'sign up', 'register', 'welcome to', 'log in to', 'sign in to',
+  '登录或注册', '登入或注册', '注册或登录', '注册登录', '立即注册', '登录', '注册',
+  '欢迎使用', '欢迎加入',
+  '帖子未找到', '帖子不存在', '推文不存在', '页面不存在',
+  'post not found', 'tweet not found', 'page not found',
+]);
+
+/** X 页面级泛化标题——不是文章标题:
+ *  ① profile/推文页 <title> "用户名 (@handle) on X"
+ *  ② 未登录登录壳 <title>：中英各种「Log in or sign up for X」「登录或注册 X」
+ *     「Sign in to X」「Welcome to X」等
+ *  ③ 帖子不存在壳：「帖子未找到 - X」「Post not found on X」
+ *  ④ 裸品牌名 "X（以前称为 Twitter）"
+ *  Jina 降级抓取拿到这些时必须回退到正文标题/deriveTitle（历史 bug：
+ *  ecommartinez_2126380535383515379 等 6 篇列表标题显示成「登录或注册 X」，
+ *  guishou_56_1974451349598412876 显示成 "Log in or sign up for X"）。 */
+export function isGenericXTweetPageTitle(title: string): boolean {
+  const t = (title || '').replace(/[​‌‍﻿]/g, '').replace(/\s+/g, ' ').trim();
+  // ① 用户名 (@handle) on X —— profile/推文页页面标题
+  if (/\(@[A-Za-z0-9_]+\)\s*on\s+X\s*$/i.test(t)) return true;
+  // ④ 裸品牌名 "X" / "X（以前称为 Twitter）"
+  if (/^x(\s*[（(][^）)]*[）)])?$/i.test(t)) return true;
+  // ②③ 登录壳 / 帖子不存在壳：X 的页面文案是固定串，剥掉品牌后缀与「| 404」装饰后
+  // 整句精确命中白名单才算泛化标题（含实义内容的 "Welcome to the AI era" 不会被误杀）
+  const core = t
+    .replace(/[|｜].*$/, '')
+    .replace(/\s+[（(][^（）()]*[）)]\s*$/, '')
+    .replace(/\s*[-–—:：·]\s*(X|Twitter|推特)\s*$/i, '')
+    .replace(/\s+on\s+(X|Twitter|推特)\s*$/i, '')
+    .replace(/\s+(X|Twitter|推特)\s*$/i, '')
+    .trim()
+    .toLowerCase();
+  return X_PAGE_SHELL_TITLES.has(core);
+}
+
 export function parseJinaAiContent(rawText: string, parsed: ParsedTweetUrl): { title: string; text: string; photos: TweetPhoto[] } {
   const photos: TweetPhoto[] = [];
 
@@ -900,7 +939,7 @@ export function parseJinaAiContent(rawText: string, parsed: ParsedTweetUrl): { t
   // X 页面泛化标题（"用户名 (@handle) on X"）是 profile/推文页的 <title>，不是文章标题。
   // 命中时优先取正文首个 markdown 标题，再退到 deriveTitle，避免列表里显示成页面标题
   //（历史 bug：leo_xiaolei_2090814252877824234 标题显示成"刘多肉 (@leo_xiaolei) on X"）。
-  const genericXPageTitle = /\(@[A-Za-z0-9_]+\)\s*on\s+X\s*$/i.test(title || '');
+  const genericXPageTitle = isGenericXTweetPageTitle(title || '');
   if ((!title || title.startsWith('https://t.co/') || genericXPageTitle) && content) {
     const heading = genericXPageTitle ? content.match(/^#{1,6}\s+(.+)$/m) : null;
     title = (heading && heading[1].trim()) || deriveTitle(content, 80) || title;

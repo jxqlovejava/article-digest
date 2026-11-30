@@ -306,6 +306,8 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
 - **部署后必须验证服务器源文件**：scp 后 `grep <关键改动> /home/ubuntu/tweet-disgest/src/...` 确认，再执行 deploy.sh
 - **docker-compose 1.29.2 有 ContainerConfig bug**：不能用来启停容器。构建用 `docker build`，容器管理用 `docker run/rm`，nginx 用 `kill -s HUP` 热重载
 - **端口 3000 被占用时需手动清理**：`sudo docker rm -f $(sudo docker ps -aq)` 清场再启动
+- **外部脚本绝不直接写 `data/meta.json`**（2026-11-30 踩过：一个批量重抓脚本用 `json.dump(open(META,'w'))` 回写 hidden 标志，与 app 的 `saveMeta()` 并发写同一文件 → 文件被截断+交错损坏，app `loadMeta()` 解析失败静默返回 `[]`，列表页 total=0，随时会被下一次 `saveMeta()` 覆盖成空库）。正确做法：**改 meta 必须「`docker stop` app → 写临时文件 + 校验 JSON + `os.replace()` 原子替换 → `docker start` + `docker kill -s HUP tweet-nginx`」**；只调 `/api/*` 接口不需要碰文件。恢复手段（本次靠这套救回 3482 条）：① `renderer.saveMeta/loadMeta` 无原子写，损坏后先 `cp` 留底；② 从损坏文件按大括号配对扫描逐条 `json.loads(strict=False)`  salvage（本次 2611 条）；③ 缺口由 `data/articles/*.html` 反解（`<title>`/`.author-name`/`.author-handle`/`.source-link href`/`.date`/`.stat`）+ `topics.json` 的 `categories[].subs[].articles[]` 补 `topics`；`savedTimestamp` 用文件 mtime，`tweetTimestamp` 按 `formatDate` 反解（容器本地时区，实测偏移 0）；④ `hidden` 用「被别的文章正文引用（本地 `/articles/x.html` 链接或 x.com status URL）且存档时间差 ≤600s」推断（实测 tp324/fp24/miss55）；⑤ `unread` 用 `data/memory/trace/articles/*.jsonl` 的 read 事件反推 false。永久丢失：`summary`/`contentKey` 原文（可靠补偿扫描重生成）
+- **Jina 降级抓 x.com 会抓到「登录壳」页面**：FxTwitter 失败回退 Jina 时，未登录的 x.com 返回登录墙，`Title:` 是「登录或注册 X」被当文章标题存库（存量 5 篇）。修法：`fetcher.isGenericXTweetPageTitle()` 统一识别「(@handle) on X」/「登录或注册 X」/「Sign in|Log in|Welcome to X」/裸「X」，命中后回退正文首个 markdown 标题 → `deriveTitle`
 
 **代码修改：**
 - **改 CSS/样式必须改两处**：`renderTweetHtml()` 和 `renderIndexHtml()` 各有一个 `<style>` 块，变量/主题色/公共样式改一处另一处不生效。用 `replace_all: true`
