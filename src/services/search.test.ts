@@ -262,6 +262,19 @@ describe('searchArticles with mocked embeddings', () => {
     assert.ok(ids.includes('kitten.html'));
   });
 
+  it('CJK query with only 1 keyword hit still tops up with semantic candidates', async () => {
+    // 复现 QA「还有吗」事故：追问改写嵌入了历史回答里的专名(Killian)，
+    // 关键词只命中 1 篇，语义搜索被 CJK 短路跳过，其余主题相关文章全丢。
+    search.insertArticle({ fileName: 'killian.html', title: 'Killian 的小红书虚拟资料复盘', author: 'K', authorHandle: 'k', body: '选品思路 复盘' });
+    search.insertArticle({ fileName: 'sidejob.html', title: '人人都能干副业', author: 'G', authorHandle: 'g', body: '副业方向选择方法' });
+    await search.generateEmbedding('killian.html', 'killian');
+    await search.generateEmbedding('sidejob.html', 'sidejob');
+
+    const ids = await search.searchArticles('除了Killian的复盘还有哪些副业方向选择方法类文章');
+    assert.ok(ids.includes('killian.html'), 'keyword hit must stay');
+    assert.ok(ids.includes('sidejob.html'), 'semantic must top up when keyword hits are few');
+  });
+
   it('returns keyword match when embedder is null', async () => {
     search.setTestEmbedder(null);
     search.insertArticle({ fileName: 'cat.html', title: 'Cat', author: 'A', authorHandle: 'a', body: 'Meow' });

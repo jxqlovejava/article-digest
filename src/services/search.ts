@@ -689,15 +689,13 @@ export async function searchArticles(query: string): Promise<string[]> {
   const isCjk = containsCjk(normalized);
   const ftsResults = keywordSearch(normalized);
 
-  // CJK with hits: skip semantic (keyword is good enough for CJK)
-  if (isCjk && ftsResults.length > 0) {
-    return ftsResults.slice(0, MAX_SEARCH_RESULTS);
-  }
-  // Non-CJK with enough hits: skip semantic
+  // Enough keyword hits: skip semantic. Same threshold for CJK and ASCII —
+  // 1-2 个 CJK 关键词命中就短路语义曾是 QA 召回盲区(「还有吗」事故：1 hit 直接返回，
+  // 其余主题相关文章全靠语义，却被跳过)。
   if (ftsResults.length >= 3) {
     return ftsResults.slice(0, MAX_SEARCH_RESULTS);
   }
-  // Fall through: try semantic for CJK with 0 results, or non-CJK with < 3 results
+  // Fall through: keyword hits too few (CJK or non-CJK) — top up with semantic
 
   const semanticResults = await semanticSearch(normalized);
   const seen = new Set(ftsResults);

@@ -125,7 +125,7 @@ async function rewriteQueryForRetrieval(question: string, history: ChatMessage[]
   try {
     const histText = hist.map(m => `${m.role === 'user' ? '用户' : '助手'}: ${m.content}`).join('\n');
     const rewritten = await chat([
-      { role: 'system', content: '把用户的追问改写成可独立检索的完整问题。只输出改写后的问题本身,不要解释,不要引号,保持原语言。' },
+      { role: 'system', content: '把用户的追问改写成可独立检索的完整问题。只输出改写后的问题本身,不要解释,不要引号,保持原语言。不要照搬历史回答中出现的文章标题、作者名、品牌名等专有名词——这些词会把检索锁死到单篇文章,用通用主题词概括指代对象。' },
       { role: 'user', content: `对话历史:\n${histText}\n\n最新问题: ${question}\n\n改写为独立问题:` },
     ], { temperature: 0, maxTokens: 120 });
     const q = (rewritten || '').trim().replace(/^["「『]|["」』]$/g, '');
