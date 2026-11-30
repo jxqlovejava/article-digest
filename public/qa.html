@@ -941,8 +941,8 @@ function buildMessageHtml(m, i) {
     '<div class="bubble">'+simpleMarkdown(m.content)+'</div>';
   if (m.sources && m.sources.length) {
     var sid = 'src-'+i;
-    html += '<button class="sources-toggle" onclick="toggleSources(\''+sid+'\')">▸ 查看来源 ('+m.sources.length+'篇)</button>';
-    html += '<div class="sources-list" id="'+sid+'">';
+    html += '<button class="sources-toggle" onclick="toggleSources(\''+sid+'\')">▾ 查看来源 ('+m.sources.length+'篇)</button>';
+    html += '<div class="sources-list open" id="'+sid+'">';
     for (var j = 0; j < m.sources.length; j++) {
       var s = m.sources[j];
       html += '<a class="source-item" href="'+(s.fileName?'/articles/'+s.fileName:(s.tweetUrl||'#'))+'">'+escapeHtml(s.title)+' — '+escapeHtml(s.author)+'</a>';
@@ -1696,7 +1696,7 @@ function updateAssistantBubble(index, text, sources) {
     var sid = 'src-' + index;
     var toggleBtn = document.createElement('button');
     toggleBtn.className = 'sources-toggle';
-    toggleBtn.textContent = '▸ 查看来源 (' + sources.length + '篇)';
+    toggleBtn.textContent = '▾ 查看来源 (' + sources.length + '篇)';
     toggleBtn.onclick = function() {
       var list = document.getElementById(sid);
       if (list) {
@@ -1708,7 +1708,7 @@ function updateAssistantBubble(index, text, sources) {
     el.appendChild(toggleBtn);
 
     var list = document.createElement('div');
-    list.className = 'sources-list';
+    list.className = 'sources-list open';
     list.id = sid;
     list.innerHTML = sources.map(function(s) {
       return '<a class="source-item" href="' + (s.fileName ? '/articles/' + s.fileName : (s.tweetUrl || '#')) + '">' +
