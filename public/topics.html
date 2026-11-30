@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <link rel="icon" type="image/png" href="/favicon.png?v=3" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=3" />
+  <title>主题聚合</title>
+  <style>
+    :root {
+      --bg: #f5f5f5; --surface: #fff; --text: #1a1a1a;
+      --text-secondary: #888; --text-tertiary: #aaa;
+      --accent: #5a5a5a; --accent-bg: #f0f0f0;
+      --border: #eee; --shadow-sm: rgba(0,0,0,0.05); --shadow-md: rgba(0,0,0,0.1);
+    }
+    [data-theme="dark"] {
+      --bg: #0f0f0f; --surface: #1a1a1a; --text: #e8e8e8;
+      --text-secondary: #b0b0b0; --text-tertiary: #888;
+      --accent: #b0b0b0; --accent-bg: #2a2a2a;
+      --border: #3a3a3a; --shadow-sm: rgba(0,0,0,0.3); --shadow-md: rgba(0,0,0,0.4);
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; min-height: 100vh; min-height: 100dvh; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased; transition: background 0.3s ease, color 0.3s ease;
+      line-height: 1.7;
+    }
+    .nav-bar {
+      position: sticky; top: 0; z-index: 50;
+      display: flex; align-items: center; gap: 8px;
+      padding: max(8px, env(safe-area-inset-top)) 16px 10px;
+      background: var(--bg);
+    }
+    .nav-bar .back-link {
+      width: 36px; height: 36px; border-radius: 50%; flex-shrink: 0;
+      background: var(--surface); color: var(--text-secondary); cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      text-decoration: none; box-shadow: 0 1px 4px var(--shadow-sm);
+      -webkit-tap-highlight-color: transparent;
+    }
+    .nav-bar .back-link:hover { color: var(--text); }
+    .nav-bar .back-link svg { width: 20px; height: 20px; }
+    .nav-bar .nav-title { font-size: 20px; font-weight: 700; color: var(--text); flex: 1; }
+    .theme-btn {
+      width: 36px; height: 36px; border: none; border-radius: 50%;
+      background: transparent; color: var(--text-secondary); cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .theme-btn:hover { color: var(--text); }
+    .container { max-width: 840px; margin: 0 auto; padding: 0 16px 40px; }
+    .stats-line { font-size: 13px; color: var(--text-secondary); margin: 8px 0 16px; }
+    .category-card {
+      background: var(--surface); border-radius: 12px; padding: 16px;
+      margin-bottom: 16px; box-shadow: 0 1px 3px var(--shadow-sm);
+      transition: background 0.3s ease;
+    }
+    .category-title { font-size: 17px; font-weight: 700; margin-bottom: 8px; }
+    .sub-block { border-top: 1px solid var(--border); padding: 10px 0; }
+    .sub-block:first-of-type { border-top: none; }
+    .sub-header {
+      display: flex; align-items: center; gap: 8px; cursor: pointer;
+      user-select: none; padding: 4px 0; -webkit-tap-highlight-color: transparent;
+    }
+    .sub-header:hover .sub-name { color: var(--text); }
+    .sub-caret {
+      width: 14px; height: 14px; flex-shrink: 0; color: var(--text-tertiary);
+      transition: transform 0.15s ease;
+    }
+    .sub-block.open .sub-caret { transform: rotate(90deg); }
+    .sub-name { font-size: 15px; font-weight: 600; color: var(--text-secondary); flex: 1; transition: color 0.15s; }
+    .sub-block.open .sub-name, .sub-block.flash .sub-name { color: var(--text); }
+    .sub-count {
+      font-size: 12px; color: var(--accent); background: var(--accent-bg);
+      padding: 1px 8px; border-radius: 10px; flex-shrink: 0;
+    }
+    .article-list { display: none; margin: 6px 0 4px 22px; }
+    .sub-block.open .article-list { display: block; }
+    .topic-article {
+      display: block; padding: 8px 0; text-decoration: none;
+      border-bottom: 1px solid var(--border);
+    }
+    .topic-article:last-child { border-bottom: none; }
+    .article-title { font-size: 14px; color: var(--text); line-height: 1.5; }
+    .article-meta { font-size: 12px; color: var(--text-tertiary); margin-top: 2px; }
+    .unread-dot {
+      display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+      background: var(--accent); margin-right: 5px; vertical-align: 2px;
+    }
+    .empty { text-align: center; color: var(--text-tertiary); padding: 60px 20px; font-size: 14px; line-height: 2; }
+    .skeleton {
+      height: 14px; border-radius: 6px; margin: 10px 0;
+      background: linear-gradient(90deg, var(--accent-bg) 25%, var(--border) 50%, var(--accent-bg) 75%);
+      background-size: 200% 100%; animation: skeleton-pulse 1.4s infinite;
+    }
+    @keyframes skeleton-pulse { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+    @media (max-width: 480px) {
+      .nav-bar .nav-title { font-size: 18px; }
+      .article-list { margin-left: 14px; }
+    }
+  </style>
+</head>
+<body>
+<div class="page-wrapper">
+  <div class="nav-bar">
+    <a class="back-link" href="/" aria-label="返回">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+    </a>
+    <div class="nav-title">主题聚合</div>
+    <button class="theme-btn" onclick="toggleTheme()" aria-label="切换主题">
+      <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:20px;height:20px"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+      <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:20px;height:20px;display:none"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    </button>
+  </div>
+
+  <div class="container">
+    <div class="stats-line" id="statsLine"></div>
+    <div id="topicsRoot">
+      <div class="category-card"><div class="skeleton" style="width:40%"></div><div class="skeleton" style="width:70%"></div><div class="skeleton" style="width:55%"></div></div>
+      <div class="category-card"><div class="skeleton" style="width:35%"></div><div class="skeleton" style="width:65%"></div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  var t = localStorage.getItem('theme');
+  if (t) document.documentElement.setAttribute('data-theme', t);
+  else if (window.matchMedia('(prefers-color-scheme:dark)').matches) document.documentElement.setAttribute('data-theme', 'dark');
+  updateThemeIcon();
+})();
+
+function toggleTheme() {
+  var c = document.documentElement.getAttribute('data-theme');
+  var n = c === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', n);
+  localStorage.setItem('theme', n);
+  updateThemeIcon();
+}
+
+function updateThemeIcon() {
+  var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  var s = document.getElementById('theme-icon-sun');
+  var m = document.getElementById('theme-icon-moon');
+  if (s) s.style.display = isDark ? 'none' : '';
+  if (m) m.style.display = isDark ? '' : 'none';
+}
+
+function escapeHtml(s) {
+  return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function formatDate(ts) {
+  if (!ts) return '';
+  var d = new Date(ts);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+var expandedSubs = {};
+try {
+  var saved = JSON.parse(localStorage.getItem('topicsExpanded') || '{}');
+  for (var k in saved) expandedSubs[k] = true;
+} catch (e) { /* 忽略坏数据 */ }
+
+function toggleSub(subId) {
+  var block = document.getElementById('sub-' + subId);
+  if (!block) return;
+  var open = block.classList.toggle('open');
+  if (open) expandedSubs[subId] = true; else delete expandedSubs[subId];
+  try { localStorage.setItem('topicsExpanded', JSON.stringify(expandedSubs)); } catch (e) {}
+}
+
+function renderTree(data) {
+  var root = document.getElementById('topicsRoot');
+  var stats = document.getElementById('statsLine');
+
+  var catCount = data.categories.length;
+  var subCount = 0;
+  data.categories.forEach(function(c) { subCount += c.subs.length; });
+  stats.textContent = catCount + ' 个大类 · ' + subCount + ' 个子类 · 覆盖 ' + data.totalArticles + ' 篇文章';
+
+  if (!catCount) {
+    root.innerHTML = '<div class="empty">还没有主题。<br>文章保存并生成摘要后会自动归入主题，存量文章跑 backfill 后也会出现在这里。</div>';
+    return;
+  }
+
+  var html = '';
+  data.categories.forEach(function(cat) {
+    html += '<div class="category-card"><div class="category-title">' + escapeHtml(cat.name) + '</div>';
+    cat.subs.forEach(function(sub) {
+      var isOpen = expandedSubs[sub.id] ? ' open' : '';
+      html += '<div class="sub-block' + isOpen + '" id="sub-' + escapeHtml(sub.id) + '">';
+      html += '<div class="sub-header" onclick="toggleSub(\'' + escapeHtml(sub.id) + '\')">';
+      html += '<svg class="sub-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
+      html += '<span class="sub-name">' + escapeHtml(sub.name) + '</span>';
+      html += '<span class="sub-count">' + sub.articles.length + '</span></div>';
+      html += '<div class="article-list">';
+      sub.articles.forEach(function(a) {
+        html += '<a class="topic-article" href="/articles/' + encodeURIComponent(a.fileName) + '">';
+        html += '<div class="article-title">' + (a.unread ? '<span class="unread-dot"></span>' : '') + escapeHtml(a.title) + '</div>';
+        html += '<div class="article-meta">' + escapeHtml(a.author) + (a.savedTimestamp ? ' · ' + formatDate(a.savedTimestamp) : '') + '</div>';
+        html += '</a>';
+      });
+      html += '</div></div>';
+    });
+    html += '</div>';
+  });
+  root.innerHTML = html;
+}
+
+async function loadTopics() {
+  try {
+    var res = await fetch('/api/topics');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    var data = await res.json();
+    renderTree(data);
+
+    // ?sub=<subId> 从文章页 chip 跳入:强制展开并滚动定位
+    var q = new URLSearchParams(location.search);
+    var target = q.get('sub');
+    if (target) {
+      var block = document.getElementById('sub-' + target);
+      if (block) {
+        block.classList.add('open', 'flash');
+        expandedSubs[target] = true;
+        try { localStorage.setItem('topicsExpanded', JSON.stringify(expandedSubs)); } catch (e) {}
+        setTimeout(function() { block.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 50);
+      }
+    }
+  } catch (err) {
+    document.getElementById('topicsRoot').innerHTML =
+      '<div class="empty">加载失败：' + escapeHtml(err.message || '网络错误') + '</div>';
+  }
+}
+
+loadTopics();
+</script>
+</body>
+</html>

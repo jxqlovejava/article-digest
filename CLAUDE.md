@@ -138,11 +138,26 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **问答回流**: `/api/qa` 与 `/api/qa/stream` 结束后 `traceQA()`(question + answerGist 500 字 + sources)写 L1 `data/memory/trace/qa/`;流式要求回答 ≥20 字才记(半截错误流不记)。Surface/eventType 均加 `'qa'`,L2 consolidation prompt 通用无需改
 - **已知既有问题**(2026-08-23 确认存在于 HEAD,与本次无关): `knowledge-api.test.ts` 挂起(express server 不关), `synthesis.test.ts` topic-cluster 用例 1 失败
 
+### 主题聚合目录（/topics，两层主题树）
+
+- **定位**: 摘要层之上的归类层——每篇文章由 LLM 归入「大类 → 子类」形成可浏览目录，替代 `knowledge.html` 的「知识聚类」tab（`/api/knowledge/clusters` 接口保留，前端渲染已删）
+- **双写结构**: `data/topics.json` 是唯一真相（注册表 cat → sub → fileName[]）；`meta.json` 的 `topics` 字段冗余存 `{catId,catName,subId,subName,primary}`，文章页/列表直接读 meta 不查注册表
+- **命名漂移防线**: `normalizeTopicName()`（去全部空白 + 小写）在**全注册表**范围 find-or-create——prompt 里目录只列文章数 Top 50 子类，"没列到"不等于"该新建"，否则 LLM 换个写法就造重复类；`sanitizeAssignments` 限名长 20 字、最多 2 主题、按归一化名去重
+- **move 语义**: `applyAssignments` 每次把文章从非目标子类摘除，force 重派不留残渣
+- **文章页 chips 是补丁不是模板**: 文章 HTML 保存时已预渲染，主题却在摘要生成后才指派 → `patchArticleChips()` 用 `<!--topic-chips-->` 注释对**幂等替换**，注入 `<div class="article-content">` 之前，**全内联样式**（文章页 CSS 内嵌在 HTML、索引页没有）。chip 链接 `/topics?sub=<subId>`，topics.html 读到 query 就强制展开 + 滚动定位（`.flash`）
+- **三层触发**: `saveTweetInternal` 摘要成功后 fire-and-forget 指派 → 外文文章在 `translateArticleContent` 完成后 force 重派（按中文重摘要后） → 30min 补偿扫描 `scanUnassignedTopics(4)`；存量 `npm run backfill:topics`（`ONLY=<file>` 单篇 force 重派、`LIMIT=<n>` 限量，并发 3 + 连续失败 10 熔断）
+- **前置条件是"有摘要"**: `assignArticleTopics` 无摘要返回 null 交给摘要链路，所以顺序天然锁死为 翻译 → 摘要 → 主题。改动摘要生成时机时必须同步确认主题指派仍能触发
+- **API**: `GET /api/topics`（浏览树，剔除 hidden/已删文章，顺带 `pruneRegistry` 回写脏引用）、`POST /api/topics/assign {fileName,force}`、`POST /api/topics/merge {fromSubId,toSubId}`（名称漂移的人工兜底：迁移文章 + 删源子类 + 同步改写 meta 冗余引用 + 重打 chips）
+- **测试**: `src/services/topics.test.ts` 只测纯函数（`sanitizeAssignments`/`applyAssignments`/`pruneRegistry`/`buildAssignPayload`），LLM 与 IO 不在单测内
+
 ### 语义搜索（bge-small-zh-v1.5，512 维中文向量）
 
 - **模型**: 旧 `all-MiniLM-L6-v2`(384 维英文)对中文查询基本无效。换 `Xenova/bge-small-zh-v1.5`(512 维)。bge 检索约定:**查询侧加指令前缀**「为这个句子生成表示以用于检索相关文章:」,文档侧(生成时)不加
 - **模型切换清库**: `articles_vec` 存的是模型维数相关向量,换模型必须整表清空重生成。`search_meta` 表记 `embedding_model`;`openDb()` 检测记录 ≠ 当前模型且 `articles_vec` 有行时 `DELETE FROM articles_vec` 并 log。**老库升级路径**(search_meta 是新增表,老库无记录):`storedModel` 为 undefined 但可能有旧向量——按 `vecCount>0` 清,不能只看 `storedModel!==undefined`
 - **维度防混库**: `semanticSearch` 对 `byteLength !== EMBEDDING_DIM*4` 的向量直接跳过(防 NaN 相似度)
+- **低命中必须换通道，不能短路**: `searchArticles` 旧逻辑 CJK 分支「关键词 ≥1 命中就返回、不跑语义」（非 CJK 是 `>=3`）——**1 命中最毒**：0 命中会触发简化重试，1 命中是"自信地错"。现统一 `ftsResults.length >= 3` 才跳语义，1-2 命中时语义补召（关键词结果仍排前）。案例: 追问「还有吗」只召回 1 篇 → 答案咬死「知识库里只有这一篇」
+- **追问改写禁专名**: `rewriteQueryForRetrieval` 若锚定上一条**助手回答**改写，会把文章标题/作者名/品牌名带进 query（ASCII 品牌词在 `scoreContentDoc` 里是硬 AND 条件），检索被锁死到单篇。prompt 已加「不要照搬历史回答中的专有名词，用通用主题词概括指代对象」；用户原文反而干净
+- **QA 漏召回排查入口**: 先看 `data/memory/trace/qa/*.jsonl` 的 `sources` 字段——候选层丢的还是生成层丢的一眼可辨（该案例候选就 1 篇，属检索层）
 - **模型权重下载**: huggingface.co 国内不通。`getEmbedder()` 设 `env.allowLocalModels=false` + `env.remoteHost = HF_REMOTE_HOST || 'https://hf-mirror.com'`;权重落 `data/.cache/transformers`(host 卷,首跑 ~95MB)。本地缓存已存在时 `allowLocalModels=false` 不影响读取(仍先查 cacheDir)
 - **存量回填**: `npm run backfill:embeddings`(`scripts/backfill-embeddings.js`,容器内 `node scripts/backfill-embeddings.js`,需要 dist/)。幂等(`INSERT OR REPLACE`),逐篇 title+author+正文前 4000 字
 - **Docker 镜像 sharp 坑**(踩过): `@xenova/transformers` 的 RawImage 模块 **import 时强校验 sharp**(`if(!s) throw "Unable to load image processing library"`),sharp 是硬依赖(非 optional)。**不能 stub sharp 为 null**(之前 `--ignore-scripts` + null stub 让整库 semantic 静默失效)。必须装真实 sharp: 其 0.32 install 脚本从 github 下载 libvips + sharp.node(国内超时),用 npmmirror 重定向两个下载点——`ENV npm_config_sharp_libvips_binary_host=https://npmmirror.com/mirrors/sharp-libvips`(sharp 当 distHost,URL 自动拼 `/v8.14.5/{filename}`;别用 `SHARP_DIST_BASE_URL`,它被直接当 baseUrl 不带版本路径会 404)+ `ENV npm_config_sharp_binary_host=https://npmmirror.com/mirrors/sharp`(覆盖 prebuild-install 的 sharp.node)。装不上时 node-gyp 回退源码编译(镜像有 g++/make/python3)。`npm rebuild better-sqlite3 --build-from-source` 保证原生绑定确定。**deploy.sh 的 base 哈希必须含 Dockerfile.base**(只 hash package*.json 会在仅改 Dockerfile 时沿用坏镜像)
@@ -318,6 +333,10 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
 4. **验证失败** — 停下来修复，不部署
 
 即三步闭环：验证 → 通过 → 部署。不需要逐条确认，除非验证失败。
+
+### 存量文章默认不批量处理（省 token）
+
+**默认只对明确指定的文章做处理，不对存量全量跑翻译/摘要/重抓等批量任务**——全量跑 token 浪费太大（2026-09-30 用户要求）。修复类改动验证 1-2 篇样本即可；确需全量时先报预估规模等用户确认。例外：`renderTweetHtml()` 模板类改动影响所有文章展示的，存量 HTML 同步仍属部署闭环一部分（上一条第 3 点），不算"批量处理"。
 
 ### 改前读代码
 

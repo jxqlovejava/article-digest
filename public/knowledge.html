@@ -81,15 +81,6 @@
       background: var(--accent-bg); color: var(--accent); font-size: 11px;
       margin-right: 6px;
     }
-    .cluster-item {
-      padding: 12px 0; border-bottom: 1px solid var(--border);
-    }
-    .cluster-item:last-child { border-bottom: none; }
-    .cluster-topic {
-      font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 4px;
-    }
-    .cluster-summary { font-size: 13px; color: var(--text-secondary); line-height: 1.6; }
-    .cluster-count { font-size: 12px; color: var(--text-tertiary); margin-top: 4px; }
     .synthesis-item {
       padding: 12px 0; border-bottom: 1px solid var(--border);
     }
@@ -189,10 +180,6 @@
   </div>
 
   <div class="tab-panel" id="tab-insight">
-  <!-- Topic Clusters -->
-  <h2>知识聚类</h2>
-  <div class="card" id="clusters"><div class="skeleton skeleton-h skeleton-w60"></div><div class="skeleton skeleton-h skeleton-w40"></div></div>
-
   <!-- Synthesis -->
   <h2>周期性总结</h2>
   <div class="card" id="syntheses"><div class="skeleton skeleton-h skeleton-w60"></div><div class="skeleton skeleton-h skeleton-w40"></div></div>
@@ -348,70 +335,6 @@ async function submitAnswer(i) {
   if (btn) { btn.disabled = false; btn.textContent = '提交'; }
 }
 
-function renderClusters(data) {
-  var el = document.getElementById('clusters');
-  if (!data || data.error) {
-    el.innerHTML = '<div class="error-state">加载失败: ' + (data ? data.error : '未知错误') + '</div>';
-    return;
-  }
-  var clusters = data.data;
-  if (!clusters || clusters.length === 0) {
-    el.innerHTML = '<div class="empty-state">暂无知识聚类</div>' +
-      '<div class="action-btn-row" style="justify-content:center"><button class="action-btn" onclick="generateClusters(this)">生成聚类</button></div>' +
-      '<div class="action-msg" style="text-align:center" id="clusterMsg"></div>';
-    return;
-  }
-  el.innerHTML = clusters.map(function(c) {
-    var topic = c.topic || '未分类';
-    // Make bare-keyword topics (from fallback) look better
-    if (/^[a-zA-Z]+$/.test(topic)) topic = '#' + topic;
-    if (/^[一-鿿]{1,2}$/.test(topic)) topic = topic + ' 相关';
-
-    var html = '<div class="cluster-item">' +
-      '<div class="cluster-topic">' + escapeHtml(topic) + '</div>';
-
-    // Summary: split by newlines into separate points
-    if (c.summary) {
-      var lines = c.summary.split('\n').filter(function(l) { return l.trim(); });
-      if (lines.length > 1) {
-        html += '<div class="cluster-summary">' + lines.map(function(l) {
-          return '<div style="margin-bottom:6px">' + escapeHtml(l.trim()) + '</div>';
-        }).join('') + '</div>';
-      } else {
-        html += '<div class="cluster-summary">' + escapeHtml(c.summary) + '</div>';
-      }
-    }
-
-    // Agreements / disagreements
-    var agreements = c.agreements || [];
-    var disagreements = c.disagreements || [];
-    if (agreements.length > 0) {
-      html += '<div style="color:#2e7d32;font-size:13px;margin-top:8px;line-height:1.6">' +
-        agreements.map(function(a) { return '✓ ' + escapeHtml(a); }).join('<br>') + '</div>';
-    }
-    if (disagreements.length > 0) {
-      html += '<div style="color:#c0392b;font-size:13px;margin-top:4px;line-height:1.6">' +
-        disagreements.map(function(d) { return '⚠ ' + escapeHtml(d); }).join('<br>') + '</div>';
-    }
-
-    // Article links with titles
-    var articleFileNames = c.articleFileNames || [];
-    var articleTitles = c.articleTitles || [];
-    if (articleFileNames.length > 0) {
-      html += '<div class="cluster-count">' + articleFileNames.length + ' 篇文章</div>';
-      html += '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px">';
-      for (var ai = 0; ai < articleFileNames.length; ai++) {
-        var title = articleTitles[ai] || articleFileNames[ai];
-        html += '<a href="/articles/'+articleFileNames[ai]+'" style="font-size:12px;color:var(--accent);text-decoration:none;padding:2px 8px;background:var(--accent-bg);border-radius:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:200px">' + escapeHtml(title.length > 30 ? title.substring(0,28)+'…' : title) + '</a>';
-      }
-      html += '</div>';
-    }
-
-    html += '</div>';
-    return html;
-  }).join('');
-}
-
 function renderSyntheses(data) {
   var el = document.getElementById('syntheses');
   if (!data || data.error) {
@@ -478,22 +401,6 @@ function escapeHtml(text) {
 
 // ── Generation helpers ──
 
-async function generateClusters(btn) {
-  if (btn) { btn.disabled = true; btn.textContent = '生成中...'; }
-  var msg = document.getElementById('clusterMsg');
-  if (msg) msg.textContent = '正在生成知识聚类（可能需要几十秒）...';
-  try {
-    var res = await apiPost('/api/knowledge/clusters/rebuild');
-    if (msg) msg.textContent = res.success
-      ? '生成成功！刷新中...'
-      : '生成失败: ' + (res.error || '未知错误');
-    setTimeout(function() { apiGet('/api/knowledge/clusters').then(renderClusters); }, 500);
-  } catch (err) {
-    if (msg) msg.textContent = '网络错误';
-  }
-  if (btn) { btn.disabled = false; btn.textContent = '生成聚类'; }
-}
-
 async function generateSynthesis(period, btn) {
   if (btn) { btn.disabled = true; btn.textContent = '生成中...'; }
   var msg = document.getElementById('synthesisMsg');
@@ -514,7 +421,6 @@ async function generateSynthesis(period, btn) {
 Promise.all([
   apiGet('/api/knowledge/reviews/stats').then(renderStats),
   apiGet('/api/knowledge/reviews/due').then(renderDueReviews),
-  apiGet('/api/knowledge/clusters').then(renderClusters),
   apiGet('/api/knowledge/synthesis/latest').then(renderSyntheses),
 ]);
 </script>

@@ -19,6 +19,7 @@
     "migrate:lightbox": "node scripts/migrate-lightbox-zoom.js",
     "setup": "npm run build",
     "backfill:summaries": "TS_NODE_TRANSPILE_ONLY=true ts-node scripts/backfill-summaries.ts",
+    "backfill:topics": "TS_NODE_TRANSPILE_ONLY=true ts-node scripts/backfill-topics.ts",
     "backfill:embeddings": "node scripts/backfill-embeddings.js"
   },
   "dependencies": {

@@ -379,6 +379,25 @@ export function createServer(): express.Express {
   setInterval(summaryCompensationScan, 30 * 60 * 1000);
   setTimeout(summaryCompensationScan, 90 * 1000);
 
+  // 主题指派补偿扫描:兜底保存/翻译路径 fire-and-forget 失败(摘要有但主题空)
+  // 每轮上限 4 篇防 LLM 突发;启动延迟 120s(错开翻译/摘要扫描)+ 每 30 分钟
+  let topicsScanning = false;
+  async function topicsCompensationScan() {
+    if (topicsScanning) return;
+    topicsScanning = true;
+    try {
+      const { scanUnassignedTopics } = require('./services/topics');
+      const res = await scanUnassignedTopics(4);
+      if (res.scanned > 0) console.log(`[topics-scan] done: unassigned ${res.scanned}, assigned ${res.assigned}`);
+    } catch (err) {
+      console.error('[topics-scan] scan error:', err instanceof Error ? err.message : err);
+    } finally {
+      topicsScanning = false;
+    }
+  }
+  setInterval(topicsCompensationScan, 30 * 60 * 1000);
+  setTimeout(topicsCompensationScan, 120 * 1000);
+
   // ---- Opinion extraction ----
 
   app.post('/api/opinions/extract', async (req, res) => {
@@ -439,6 +458,57 @@ export function createServer(): express.Express {
 
   // ---- Knowledge Management ----
   registerKnowledgeRoutes(app);
+
+  // ---- Topic Aggregation(主题聚合目录) ----
+  app.get('/api/topics', (_req, res) => {
+    try {
+      const { getTopicsTree } = require('./services/topics');
+      res.json(getTopicsTree());
+    } catch (err) {
+      console.error('[topics] tree error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load topics' });
+    }
+  });
+
+  app.post('/api/topics/assign', async (req, res) => {
+    const { fileName, force } = req.body || {};
+    if (!fileName || typeof fileName !== 'string') {
+      res.status(400).json({ error: 'Missing fileName' });
+      return;
+    }
+    try {
+      const { assignArticleTopics } = require('./services/topics');
+      const refs = await assignArticleTopics(fileName, { force: !!force });
+      if (!refs) {
+        res.status(409).json({ error: 'LLM 不可用/文章无摘要/已指派(非 force)。补偿扫描会自动兜底。' });
+        return;
+      }
+      res.json({ success: true, topics: refs });
+    } catch (err) {
+      console.error('[topics] assign error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Assign failed' });
+    }
+  });
+
+  app.post('/api/topics/merge', (req, res) => {
+    const { fromSubId, toSubId } = req.body || {};
+    if (!fromSubId || !toSubId || typeof fromSubId !== 'string' || typeof toSubId !== 'string') {
+      res.status(400).json({ error: 'Missing fromSubId/toSubId' });
+      return;
+    }
+    try {
+      const { mergeSubs } = require('./services/topics');
+      const result = mergeSubs(fromSubId, toSubId);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'merge failed' });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err) {
+      console.error('[topics] merge error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Merge failed' });
+    }
+  });
 
   /**
    * Fire-and-forget: trigger knowledge classification, quiz generation,
@@ -618,6 +688,20 @@ export function createServer(): express.Express {
       res.end(html);
     } else {
       res.status(404).send('Knowledge page not ready');
+    }
+  });
+
+  app.get('/topics', (_req, res) => {
+    const topicsPath = path.join(getPublicDir(), 'topics.html');
+    if (fs.existsSync(topicsPath)) {
+      const html = fs.readFileSync(topicsPath, 'utf-8');
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+      });
+      res.end(html);
+    } else {
+      res.status(404).send('Topics page not ready');
     }
   });
 

@@ -9,6 +9,8 @@ import { deriveTitle } from './fetcher';
 import { insertArticle as insertSearchArticle, deleteArticle as deleteSearchArticle, syncMeta as syncSearchMeta, generateEmbedding } from './search';
 import { extractOpinions } from './opinions';
 import { generateArticleSummary } from './summary';
+import { assignArticleTopics } from './topics';
+import type { ArticleTopicRef } from './topics';
 import { normalizeScrapedText, normalizeAuthorField, normalizeTitle } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
 import { translateMarkdown, isNonChinese, markdownInlineToHtml, normalizeStylizedText } from './translate';
@@ -1456,6 +1458,10 @@ interface ArticleMeta {
   hidden?: boolean;
   /** 100-200 字中文摘要(摘要层,递进式 RAG 的摘要级);由 summary.ts 异步生成 */
   summary?: string;
+  /** 主题聚合指派(冗余存名字,文章页 chips/列表直接用);由 topics.ts 异步生成 */
+  topics?: ArticleTopicRef[];
+  /** 外文标题翻译尝试时间戳(秒)。译文无中文/失败时记录,补偿扫描 24h 内不重复尝试 */
+  titleTranslateAttemptedAt?: number;
   likes?: number;
   retweets?: number;
   replies?: number;
@@ -2085,6 +2091,10 @@ function renderIndexHtml(
       <a href="/knowledge" onclick="closeSidebar()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
         <span>知识复习</span>
+      </a>
+      <a href="/topics" onclick="closeSidebar()">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span>主题聚合</span>
       </a>
     </nav>
   </div>
@@ -3459,7 +3469,13 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
         console.error('[saveTweet] Opinion extraction failed:', err instanceof Error ? err.message : err));
       // 摘要层:中文文章保存即生成;外文文章等翻译完成后由 translateArticleContent force 重新生成
       if (tweet.sourceType === 'wechat' || !isNonChinese(tweet.text.replace(/<[^>]+>/g, ''))) {
-        generateArticleSummary(metaEntry.fileName).catch(err =>
+        generateArticleSummary(metaEntry.fileName).then(summary => {
+          // 摘要生成成功才指派主题(主题聚类的输入就是摘要);失败留给补偿扫描
+          if (summary) {
+            assignArticleTopics(metaEntry.fileName).catch(err =>
+              console.error('[saveTweet] Topic assign failed:', err instanceof Error ? err.message : err));
+          }
+        }).catch(err =>
           console.error('[saveTweet] Summary generation failed:', err instanceof Error ? err.message : err));
       }
     } catch (err) {
