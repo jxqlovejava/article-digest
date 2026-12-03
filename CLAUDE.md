@@ -29,6 +29,9 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **保存流程**: 下载到本地 → `tryUploadMediaToCos()` 上传并删本地 → `localImagePaths/localVideoPaths` 写 COS URL；上传失败回退本地相对路径
 - **历史迁移**: `docker exec <app容器> npm run migrate:cos`（可重跑，已存在跳过；不删本地文件，验证后手动 `rm -rf data/videos/* data/images/*`）
 - **视频修复**: `docker exec <app容器> npm run repair:videos`（修复下载失败回退成 video.twimg.com 的文章；下载支持 60s 无活动超时 + Range 断点续传 5 轮重试）
+  - **单篇修复**: `docker exec -e ONLY=<文件名子串> <app容器> node -r ts-node/register/transpile-only scripts/repair-twitter-videos.ts`——不加 ONLY 是**全量扫描**（每篇视频可能几百 MB，先确认磁盘）
+  - **改脚本后必须 `docker cp` 进容器**：`scripts/` 不在 volume 里（只挂了 `data/`），scp 到 `/home/ubuntu/tweet-disgest/scripts/` 对运行中的容器无效，`docker exec` 跑的是镜像里烘焙的旧副本（踩过：传了 ONLY 仍全量跑）
+  - **失败根因多为代理瞬时故障**：`Client network socket disconnected before secure TLS connection was established` = mihomo 当时选中的节点挂了；5 轮重试都在同一秒内选中同一个死节点等于没重试。诊断：`curl -s localhost:9090/proxies | jq`（看 now/history）+ `curl 'localhost:9090/proxies/<节点>/delay'`。**注意 `downloadFile` 只打印最后一次错误**（direct 兜底的报错），代理侧的真实报错被吞了
 - **视频清晰度**: FxTwitter 的 url 已是最高码率 MP4 档；更高质量只在 HLS(m3u8) 里，需 ffmpeg，未实现
 - **注意**: `package.json` 新增依赖后必须重建 `tweet-base`（`docker build -f Dockerfile.base -t tweet-base:latest .`，apt/pip 层有缓存只跑 npm install）；COS ACL 修改生效有几秒延迟
 
@@ -337,8 +340,11 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
 2. **验证通过后自动部署** — 不询问，直接走 scp + deploy.sh 流程
 3. **旧文章迁移** — 如果改了 `renderTweetHtml()` 或其他影响存量 HTML 的代码，验证时检查旧文章，同步更新后 scp 到服务器
 4. **验证失败** — 停下来修复，不部署
+5. **验证通过后自动提交并 push** — 不询问，用 `/gcp` 按功能分组 commit + push 到 origin/main。部署闭环 = 验证 → 部署 → 提交推送，三段都自动，仅验证失败才停下问人。
+   - push 走 SSH 代理：`git@github.com` **不吃 `https_proxy`**，必须显式带 `GIT_SSH_COMMAND='ssh -o ProxyCommand="/usr/bin/nc -X connect -x 127.0.0.1:7897 %h %p"'`，否则裸连挂死留僵尸 git 进程。
+   - macOS 无 `timeout` 命令，git push 别套 `timeout`（直接 `command not found` 会让 push 根本没跑）。超时用 ssh 自带 `-o ConnectTimeout` / `-o ServerAliveInterval`。
 
-即三步闭环：验证 → 通过 → 部署。不需要逐条确认，除非验证失败。
+即闭环：验证 → 通过 → 部署 → 提交推送。不需要逐条确认，除非验证失败。
 
 ### 存量文章默认不批量处理（省 token）
 

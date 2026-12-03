@@ -12,6 +12,7 @@
  *
  * Usage(容器内):
  *   docker exec app-green npx ts-node scripts/repair-twitter-videos.ts
+ *   ONLY=<文件名或子串> 只修指定文章(默认全量扫描)
  */
 
 import * as fs from 'fs';
@@ -28,7 +29,13 @@ async function main() {
     console.error('COS not configured');
     process.exit(1);
   }
-  const htmlFiles = fs.readdirSync(ARTICLES_DIR).filter(f => f.endsWith('.html'));
+  // ONLY=<文件名或子串> 时只处理匹配的文章，避免为单篇修复全量扫描
+  const only = (process.env.ONLY || '').trim();
+  const htmlFiles = fs
+    .readdirSync(ARTICLES_DIR)
+    .filter(f => f.endsWith('.html'))
+    .filter(f => !only || f.includes(only));
+  if (only) console.log(`[repair] ONLY=${only} → ${htmlFiles.length} 篇匹配`);
   let fixedArticles = 0, fixedVideos = 0, failedVideos = 0;
 
   for (const f of htmlFiles) {
