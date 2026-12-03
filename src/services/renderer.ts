@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import https from 'https';
 import axios from 'axios';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { marked, Renderer } from 'marked';
@@ -219,7 +220,7 @@ function convertMarkdownToHtml(text: string): string {
   return html;
 }
 
-function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImageUrls: string[], allVideoUrls: string[], localVideoPaths: string[]): string {
+export function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImageUrls: string[], allVideoUrls: string[], localVideoPaths: string[]): string {
   // Plain text first — otherwise escapeHtml turns &amp; into &amp;amp; (and worse).
   tweet = normalizeTweetFields(tweet);
   const dateStr = formatDate(tweet.created_timestamp);
@@ -260,6 +261,10 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
           ? (th as { original_img_url?: unknown }).original_img_url || ''
           : '') || '';
       const posterAttr = poster ? ` poster="${escapeHtml(poster)}"` : '';
+      // 推特视频下载失败(代理瞬时故障)→ 留 twimg 原链国内打不开，页面上只剩黑屏播放器 → 降级成跳原推的盒子
+      if (isDeadRemoteVideoSrc(allVideoUrls[i], src)) {
+        return videoFallbackBoxHtml(tweet.url, '原视频归档失败，点开原推观看');
+      }
       // 微信视频下载失败(localVideoPaths 仍是远程 mpvideo URL, 签名过期即死链)→ 回退封面跳转盒
       if (localVideoPaths[i] === allVideoUrls[i] && /mpvideo\.qpic\.cn/i.test(src)) {
         const vid = (src.match(/vid=([a-zA-Z0-9_]+)/) || [])[1];
@@ -354,7 +359,12 @@ function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], allImag
     if (!referencedVideoIndices.has(i)) {
       const src = localVideoPaths[i] || allVideoUrls[i];
       if (src) {
-        unreferencedMedia.push(`<video src="${src}" controls preload="metadata" class="tweet-inline-video"></video>`);
+        // 同上：下载失败的 twimg 原链不渲染死播放器
+        unreferencedMedia.push(
+          isDeadRemoteVideoSrc(allVideoUrls[i], src)
+            ? videoFallbackBoxHtml(tweet.url, '原视频归档失败，点开原推观看')
+            : `<video src="${src}" controls preload="metadata" class="tweet-inline-video"></video>`,
+        );
       }
     }
   }
@@ -3117,6 +3127,52 @@ async function downloadOnce(url: string, destPath: string, referer?: string): Pr
     });
     file.on('error', (err: Error) => cleanup(err));
   });
+}
+
+/** 远程媒体总字节数(Range: bytes=0-0 → Content-Range 尾部)；拿不到返回 NaN。用于「大文件别入库」的判断。 */
+export function probeRemoteSize(url: string): Promise<number> {
+  return new Promise(resolve => {
+    const clean = url.replace(/&amp;/g, '&');
+    const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
+    const req = https.get(clean, {
+      headers: { Range: 'bytes=0-0' },
+      timeout: 20000,
+      ...(proxy ? { agent: new HttpsProxyAgent(proxy) } : {}),
+    }, res => {
+      const m = /\/(\d+)\s*$/.exec(String(res.headers['content-range'] || ''));
+      const total = m
+        ? parseInt(m[1], 10)
+        : parseInt(String(res.headers['content-length'] || ''), 10);
+      res.resume();
+      resolve(Number.isNaN(total) ? NaN : total);
+    });
+    req.on('timeout', () => { req.destroy(); resolve(NaN); });
+    req.on('error', () => resolve(NaN));
+  });
+}
+
+/**
+ * 视频不可用(下载失败 / 体积过大不值得入库)时的降级盒。
+ * 全内联样式——文章页 CSS 内嵌在每个 HTML 里、索引页没有，靠 class 旧文章会渲染成裸链接；
+ * 灰阶配色在亮/暗两种主题下都可读，不引入新变量。
+ */
+export function videoFallbackBoxHtml(link: string, note: string): string {
+  const safeLink = escapeHtml(link || '');
+  const safeNote = escapeHtml(note || '');
+  return '<section class="video-fallback-box" style="margin:20px 0;padding:14px 16px;border:1px solid rgba(128,128,128,.35);border-radius:10px;background:rgba(128,128,128,.10)">'
+    + `<a href="${safeLink}" target="_blank" rel="noopener" style="display:flex;align-items:center;gap:12px;text-decoration:none;color:inherit">`
+    + '<span style="flex:0 0 auto;font-size:18px;line-height:1">▶</span>'
+    + '<span style="flex:1 1 auto;min-width:0">'
+    + `<span style="display:block;font-size:.95em">${safeNote}</span>`
+    + '<span style="display:block;font-size:.85em;opacity:.65">点开原推观看</span>'
+    + '</span>'
+    + '<span style="flex:0 0 auto;font-size:.9em;opacity:.55">↗</span>'
+    + '</a></section>';
+}
+
+/** 远程视频链接是否已不可用：本地没落地、还留着 twimg 原链(国内直连打不开) */
+export function isDeadRemoteVideoSrc(fallbackSrc: string, resolvedSrc: string | undefined): boolean {
+  return !!resolvedSrc && resolvedSrc === fallbackSrc && /video\.twimg\.com/i.test(resolvedSrc);
 }
 
 export function checkTweetExists(tweetId: string): boolean {

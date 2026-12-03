@@ -30,8 +30,11 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **历史迁移**: `docker exec <app容器> npm run migrate:cos`（可重跑，已存在跳过；不删本地文件，验证后手动 `rm -rf data/videos/* data/images/*`）
 - **视频修复**: `docker exec <app容器> npm run repair:videos`（修复下载失败回退成 video.twimg.com 的文章；下载支持 60s 无活动超时 + Range 断点续传 5 轮重试）
   - **单篇修复**: `docker exec -e ONLY=<文件名子串> <app容器> node -r ts-node/register/transpile-only scripts/repair-twitter-videos.ts`——不加 ONLY 是**全量扫描**（每篇视频可能几百 MB，先确认磁盘）
+  - **MAX_MB=<n>**: repair 只归档 ≤n MB 的视频，大条跳过不替换；剩下的交给 `scripts/degrade-oversized-videos.ts`（`--dry-run` 可先看）换成「点开原推观看」的跳转盒。**别把 1GB 级录屏灌 COS**（按量存储+下行流量），2026-12-03 那批 23 条里 12 条 >300MB、合计 8.75GB
+  - **存量的 `.bak-repair` / `.bak-degrade` 备份**与 HTML 同目录（`data/articles/`），验证渲染无误后可清；单篇文章回滚直接 `cp x.html.bak-degrade x.html`
   - **改脚本后必须 `docker cp` 进容器**：`scripts/` 不在 volume 里（只挂了 `data/`），scp 到 `/home/ubuntu/tweet-disgest/scripts/` 对运行中的容器无效，`docker exec` 跑的是镜像里烘焙的旧副本（踩过：传了 ONLY 仍全量跑）
   - **失败根因多为代理瞬时故障**：`Client network socket disconnected before secure TLS connection was established` = mihomo 当时选中的节点挂了；5 轮重试都在同一秒内选中同一个死节点等于没重试。诊断：`curl -s localhost:9090/proxies | jq`（看 now/history）+ `curl 'localhost:9090/proxies/<节点>/delay'`。**注意 `downloadFile` 只打印最后一次错误**（direct 兜底的报错），代理侧的真实报错被吞了
+  - **保存期不再留死播放器**：`renderTweetHtml()` 两处（`[VIDEO:N]` 替换 + 尾部补挂未引用媒体）遇到 `localVideoPaths[i] === allVideoUrls[i]` 且是 twimg 的下载失败件，输出 `videoFallbackBoxHtml(tweet.url, …)` 跳转盒（全内联样式，亮/暗色都可读）而不是 `<video src=twimg>`——以前用户只看到一个打不开的黑框，误以为「文章没视频」。单测 `src/services/video-fallback.test.ts`
 - **视频清晰度**: FxTwitter 的 url 已是最高码率 MP4 档；更高质量只在 HLS(m3u8) 里，需 ffmpeg，未实现
 - **注意**: `package.json` 新增依赖后必须重建 `tweet-base`（`docker build -f Dockerfile.base -t tweet-base:latest .`，apt/pip 层有缓存只跑 npm install）；COS ACL 修改生效有几秒延迟
 
@@ -304,7 +307,9 @@ ssh -i ~/Documents/hermes.pem ubuntu@124.220.236.129 \
 
 **部署相关：**
 - **手动 `docker restart` app 容器后必须 `docker kill -s HUP tweet-nginx`**：nginx 只在启动/HUP 时解析 upstream 主机名并缓存 IP，app 容器重建/重启换 IP 后全站 502（deploy.sh 已内置 HUP，手动 restart 没有）
-- **磁盘告警先清 docker**：`docker image prune -f` + `docker rmi tweet-disgest_app:<非活跃色>`。蓝绿双镜像 + base 重建会累积（32 个镜像曾占 11G）
+- **磁盘告警先清 docker**：`docker image prune -f` + `docker rmi tweet-disgest_app:<非活跃色>`。蓝绿双镜像 + base 重建会累积（32 个镜像曾占 11G）。**删非活跃色镜像是安全的**——`deploy.sh` 每次都 `docker build --no-cache -t $IMAGE:$NEXT` 重建，不依赖旧镜像
+  - 2026-12-03 磁盘 100% 满（40G 用 38G），一轮清出 6.1G：`docker container prune -f`(191M) + `docker image prune -f`(1.3G) + `docker rmi` 非活跃色(2.1G) + `journalctl --vacuum-size=150M`(447M) + 清 `/var/log/*.1`/`*.gz` + `apt-get clean`(115M) + `npm cache clean`/删 `~/.npm/_npx`、`~/.cache/{node,typescript}`、`/tmp/lv`
+  - **别清**：`~/.hermes`(7.2G 另一套 agent 的 state.db+skills)、`~/.cache/ms-playwright`(646M，ai-stock-hunter 的 PanWatch/雪球爬虫在用 chromium)、`~/.local/share/pnpm`(623M，store prune 后 0 可回收=全被引用)、`/swapfile`(4.1G，3.7G 内存的机器离不开 swap)、`/tmp/mf-*-stage.tar.gz`（里面是唯一的成品音频，不是缓存）、`data/videos` 里仍被 `../videos/` 引用的文件（350 个，删了文章视频就真没了）
 - **rsync 不可靠，必须用 scp**：rsync 多次报告成功但文件未同步到服务器。现在统一 `scp -i ~/Documents/hermes.pem -r`
 - **部署后必须验证服务器源文件**：scp 后 `grep <关键改动> /home/ubuntu/tweet-disgest/src/...` 确认，再执行 deploy.sh
 - **docker-compose 1.29.2 有 ContainerConfig bug**：不能用来启停容器。构建用 `docker build`，容器管理用 `docker run/rm`，nginx 用 `kill -s HUP` 热重载
