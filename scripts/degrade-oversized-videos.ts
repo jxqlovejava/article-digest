@@ -82,9 +82,11 @@ async function main() {
         continue;
       }
       const mb = size ? Math.round(size / 1e6) : 0;
+      // 面向用户的文案：只说体积/结果，不抖域名
+      const humanSize = mb >= 1000 ? `${(mb / 1024).toFixed(1)}GB` : `${mb}MB`;
       const note = mb
-        ? `原视频约 ${mb}MB，未归档（代理归档成本太高）`
-        : '原视频归档失败（video.twimg.com 国内直连打不开）';
+        ? `原视频约 ${humanSize}，未归档（过大）`
+        : '原视频未能归档，点开原推观看';
       const box = videoFallbackBoxHtml(link || src, note);
       html = html.split(full).join(box);
       articleChanged = true;

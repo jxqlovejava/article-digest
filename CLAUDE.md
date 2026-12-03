@@ -31,7 +31,7 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 - **视频修复**: `docker exec <app容器> npm run repair:videos`（修复下载失败回退成 video.twimg.com 的文章；下载支持 60s 无活动超时 + Range 断点续传 5 轮重试）
   - **单篇修复**: `docker exec -e ONLY=<文件名子串> <app容器> node -r ts-node/register/transpile-only scripts/repair-twitter-videos.ts`——不加 ONLY 是**全量扫描**（每篇视频可能几百 MB，先确认磁盘）
   - **MAX_MB=<n>**: repair 只归档 ≤n MB 的视频，大条跳过不替换；剩下的交给 `scripts/degrade-oversized-videos.ts`（`--dry-run` 可先看）换成「点开原推观看」的跳转盒。**别把 1GB 级录屏灌 COS**（按量存储+下行流量），2026-12-03 那批 23 条里 12 条 >300MB、合计 8.75GB
-  - **存量的 `.bak-repair` / `.bak-degrade` 备份**与 HTML 同目录（`data/articles/`），验证渲染无误后可清；单篇文章回滚直接 `cp x.html.bak-degrade x.html`
+  - **存量的 `.bak-repair` / `.bak-degrade` 备份**与 HTML 同目录（`data/articles/`），验证渲染无误后可清；单篇文章回滚直接 `cp x.html.bak-degrade x.html`——**必须 `sudo` 或在容器里跑**：容器写出的 HTML 属 root，host 上 ubuntu 用户 `cp` 覆盖会 Permission denied（踩过：14 篇只回滚成功 3 篇，剩下 11 篇静默留着旧文案，靠 `grep -l 旧文案` 才发现）
   - **改脚本后必须 `docker cp` 进容器**：`scripts/` 不在 volume 里（只挂了 `data/`），scp 到 `/home/ubuntu/tweet-disgest/scripts/` 对运行中的容器无效，`docker exec` 跑的是镜像里烘焙的旧副本（踩过：传了 ONLY 仍全量跑）
   - **失败根因多为代理瞬时故障**：`Client network socket disconnected before secure TLS connection was established` = mihomo 当时选中的节点挂了；5 轮重试都在同一秒内选中同一个死节点等于没重试。诊断：`curl -s localhost:9090/proxies | jq`（看 now/history）+ `curl 'localhost:9090/proxies/<节点>/delay'`。**注意 `downloadFile` 只打印最后一次错误**（direct 兜底的报错），代理侧的真实报错被吞了
   - **保存期不再留死播放器**：`renderTweetHtml()` 两处（`[VIDEO:N]` 替换 + 尾部补挂未引用媒体）遇到 `localVideoPaths[i] === allVideoUrls[i]` 且是 twimg 的下载失败件，输出 `videoFallbackBoxHtml(tweet.url, …)` 跳转盒（全内联样式，亮/暗色都可读）而不是 `<video src=twimg>`——以前用户只看到一个打不开的黑框，误以为「文章没视频」。单测 `src/services/video-fallback.test.ts`
