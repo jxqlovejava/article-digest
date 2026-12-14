@@ -22,7 +22,9 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 
 ### 腾讯云 COS（视频/图床）
 
-- **桶**: `articlevideo-1316871392`，地域 `ap-shanghai`（与 CVM 同地域，上传走内网免费）
+- **桶**: `articledigest-media-1417160461`（副号 1417160461，2026-12-14 迁入；旧桶 `articlevideo-1316871392` 仅承载存量 URL），地域 `ap-shanghai`（与 CVM 同地域，上传走内网免费），单 AZ
+- **访问凭证**: 子账号 `articledigest-bot`（QcloudCOSDataFullControl），密钥只存服务器 `.env`；主账号密钥未创建
+- **资源包**: 500GB 标准存储容量包（中国大陆通用，2026-12-14 ~ 2027-12-14），上海地域可抵扣
 - **权限**: 公有读私有写；对象标签 `type=video` / `type=image`
 - **封装**: `src/services/cos.ts`（`isCosEnabled()` 未配置时整体降级本地存储）
 - **环境变量**（服务器 `.env`，不进 git）: `COS_SECRET_ID/COS_SECRET_KEY/COS_BUCKET/COS_REGION/COS_BASE_URL/COS_TAG_VIDEO/COS_TAG_IMAGE`
