@@ -575,6 +575,9 @@ export function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], 
     .article-content hr { border: 0; border-top: 1px solid var(--border); margin: 24px 0; }
 
     @media (min-width: 769px) {
+      /* 顶部图标分别与头图/内容列左右边缘对齐(theme 按钮 36px 内 16px 图标 → 负 margin 抵消内边距) */
+      .top-bar { padding-left: 0; padding-right: 0; }
+      .top-bar .theme-btn { margin-right: -10px; }
       .article-title { font-size: 30px; }
       .article-content { font-size: 16.5px; padding: 0 32px; }
       .article-content pre { padding: 16px 20px; }
@@ -1912,6 +1915,12 @@ function renderIndexHtml(
     .refresh-btn svg { width: 15px; height: 15px; }
     .refresh-btn.spinning svg { animation: refresh-spin 0.6s linear; }
     @keyframes refresh-spin { to { transform: rotate(360deg); } }
+    @media (min-width: 741px) {
+      /* 桌面端导航与居中内容列(740px,内边距 16px)对齐:左块贴列表卡片左边框,右块贴右边框 */
+      .nav-bar { max-width: 740px; margin-left: auto; margin-right: auto; }
+      .nav-bar .theme-btn { margin-right: -7px; }
+      .header-controls { margin-right: -10px; }
+    }
     @media (max-width: 480px) {
       .nav-bar { padding: max(4px, env(safe-area-inset-top)) 16px 8px; }
       .nav-bar .nav-title { font-size: 17px; }
