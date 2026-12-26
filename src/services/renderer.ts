@@ -596,6 +596,16 @@ export function renderTweetHtml(tweet: FetchedTweet, localImagePaths: string[], 
       .article-title { font-size: 24px; }
       .article-content pre { padding: 12px; font-size: 0.825em; }
     }
+    /* mobile-content-align v1 */
+    /* chips/头图与正文左右对齐(桌面头图保持通栏) */
+    .topic-chips { padding: 0 20px; }
+    @media (min-width: 769px) {
+      .topic-chips { padding: 0 32px; }
+    }
+    @media (max-width: 480px) {
+      .topic-chips { padding: 0 20px; }
+      .header-img { width: calc(100% - 40px); margin-left: 20px; margin-right: 20px; }
+    }
     .share-menu-wrap { position: relative; display: inline-flex; align-items: center; }
     .share-btn {
       width: 32px; height: 32px; border: none; border-radius: 50%;
@@ -3693,18 +3703,14 @@ type TextSeg = Extract<Seg, { tag: false }>;
 
   // ---- 1. 读 HTML, 定位 article-content(仅正文非中文时) ----
   let html = rawHtml;
-  const cm = bodyNonChinese
-    ? /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/.exec(html)
-    : null;
+  const contentRe = /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/;
+  const cm = bodyNonChinese ? contentRe.exec(html) : null;
   if (bodyNonChinese && !cm) {
     console.log(`[async-translate] ${htmlFileName} no content div`);
     if (!titleNonChinese) return;
   }
 
-  const contentOpen = cm ? cm[1] : '';
   const innerOrig = cm ? cm[2] : '';
-  const contentClose = cm ? cm[3] : '';
-  const innerStart = cm ? cm.index + contentOpen.length : -1;
 
   // ---- 2. tag-split: 翻译纯文本段 ----
   const segs = innerOrig ? segHtml(innerOrig) : [];
@@ -3767,11 +3773,8 @@ type TextSeg = Extract<Seg, { tag: false }>;
     }
   }
 
-  // ---- 3. 拼回 HTML(仅正文有翻译时) ----
+  // ---- 3. 拼接译文；实际回填延迟到写盘前，避免覆盖并发补丁 ----
   const newInner = joinSegs(segs);
-  if (cm) {
-    html = html.substring(0, innerStart) + newInner + html.substring(innerStart + innerOrig.length);
-  }
 
   // ---- 4. 更新标题(单独翻译原标题,不用正文第一行) ----
   let newTitle = '';
@@ -3797,6 +3800,15 @@ type TextSeg = Extract<Seg, { tag: false }>;
   }
   if (!newTitle) newTitle = normalizeTitle(origTitle).substring(0, 80);
 
+  // LLM 等待期间，主题 chips、迁移脚本等可能已更新同一文件。不能把开始时读入的
+  // rawHtml 整篇写回，否则会覆盖这些并发补丁；只把译文和标题应用到最新 HTML。
+  html = fs.readFileSync(p, 'utf-8');
+  if (cm) {
+    const latestContent = contentRe.exec(html);
+    if (!latestContent) throw new Error(`article content disappeared during translation: ${htmlFileName}`);
+    const contentStart = latestContent.index + latestContent[1].length;
+    html = html.substring(0, contentStart) + newInner + html.substring(contentStart + latestContent[2].length);
+  }
   if (newTitle) {
     const ht = enc(newTitle);
     html = html.replace(/<h1 class="article-title">[\s\S]*?<\/h1>/, `<h1 class="article-title">${ht}</h1>`);

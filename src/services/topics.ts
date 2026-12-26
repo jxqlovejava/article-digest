@@ -242,13 +242,13 @@ function buildChipsHtml(refs: ArticleTopicRef[]): string {
   const links = refs.map(r =>
     `<a href="/topics?sub=${encodeURIComponent(r.subId)}" style="font-size:12px;color:var(--accent);text-decoration:none;padding:2px 10px;background:var(--accent-bg);border-radius:12px;white-space:nowrap">${escapeHtmlText(r.catName)} / ${escapeHtmlText(r.subName)}</a>`
   ).join('');
-  return `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0"><!--topic-chips-->${links}<!--/topic-chips--></div>`;
+  return `<div class="topic-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0"><!--topic-chips-->${links}<!--/topic-chips--></div>`;
 }
 
 /**
  * 文章 HTML 是保存时预渲染的静态页，主题又是摘要生成后才指派——
- * 所以指派完成后回补丁文章页：在正文前注入主题 chips（内联样式，
- * 不依赖文章页 CSS，存量/新存文章通用；重复指派先剥旧块，幂等）。
+ * 所以指派完成后回补丁文章页：在正文前注入主题 chips（链接用内联样式，
+ * 左右对齐由文章页 .topic-chips CSS 提供；重复指派先剥旧块，幂等）。
  */
 export function patchArticleChips(fileName: string, refs: ArticleTopicRef[]): void {
   try {
