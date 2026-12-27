@@ -64,6 +64,25 @@
       transition: transform 0.2s ease, box-shadow 0.2s ease; overflow: hidden;
     }
     .article-item:hover { transform: translateY(-2px) scale(1.005); box-shadow: 0 8px 24px var(--shadow-md); }
+    .swipe-wrap { position: relative; overflow: hidden; touch-action: pan-y; -webkit-touch-callout: none; background: var(--surface); border-radius: inherit; }
+    .swipe-content { position: relative; z-index: 2; background: var(--surface); transition: transform 0.25s ease; width: 100%; }
+    .swipe-actions {
+      display: none; position: absolute; right: 0; top: 0; bottom: 0;
+      align-items: stretch; z-index: 3;
+      transform: translateX(100%); transition: transform 0.25s ease;
+    }
+    .swipe-btn {
+      border: none; padding: 0 14px; font-size: 13px; color: #fff;
+      cursor: pointer; display: flex; align-items: center; justify-content: center;
+      white-space: nowrap; font-family: inherit;
+    }
+    .swipe-btn.pin { background: #5a5a5a; }
+    .swipe-btn.read { background: #7d93ad; }
+    .swipe-btn.source { background: #888; }
+    .swipe-btn.delete { background: #fa5151; }
+    @media (min-width: 481px) {
+      .swipe-actions { display: none !important; }
+    }
     .item-row { display: flex; align-items: flex-start; padding: 16px; }
     .meta-avatar {
       width: 18px; height: 18px; border-radius: 50%; object-fit: cover;
@@ -266,10 +285,126 @@ function toggleHistory() {
   if (!q) {
     if (section) section.style.display = '';
     if (sugs) sugs.style.display = '';
+    searchResults = [];
     if (results) results.innerHTML = '';
     renderHistory();
   }
 }
+
+var searchResults = [];
+var pendingResultActions = {};
+
+function updateSearchResult(fileName, changes) {
+  searchResults = searchResults.map(function(r) {
+    return r.fileName === fileName ? Object.assign({}, r, changes) : r;
+  });
+}
+
+function syncPendingButtons() {
+  var items = document.querySelectorAll('#results .article-item');
+  for (var i = 0; i < items.length; i++) {
+    var article = searchResults[Number(items[i].getAttribute('data-index'))];
+    var buttons = items[i].querySelectorAll('.swipe-btn');
+    for (var j = 0; j < buttons.length; j++) {
+      buttons[j].disabled = !!(article && pendingResultActions[article.fileName]);
+    }
+  }
+}
+
+function renderSearchResults() {
+  var results = document.getElementById('results');
+  if (!searchResults.length) {
+    results.innerHTML = '<div class="empty">没有找到相关文章</div>';
+    return;
+  }
+  results.innerHTML = searchResults.map(function(r, index) {
+    var title = r.title || r.fileName;
+    var avatarUrl = r.authorAvatar || ('https://unavatar.io/x/' + (r.authorHandle || ''));
+    var hasStats = Number(r.replies) > 0 || Number(r.retweets) > 0 || Number(r.likes) > 0;
+    var statsHtml = hasStats ? '<div class="article-stats">' +
+      '<span class="stat">' + ICONS.comment + '<span>' + (r.replies || 0) + '</span></span>' +
+      '<span class="stat">' + ICONS.repost + '<span>' + (r.retweets || 0) + '</span></span>' +
+      '<span class="stat">' + ICONS.like + '<span>' + (r.likes || 0) + '</span></span>' +
+      '</div>' : '';
+    return '<li class="article-item" data-index="' + index + '"><div class="swipe-wrap">' +
+      '<div class="item-row swipe-content">' +
+      '<a class="article-link" href="/articles/' + r.fileName + '">' +
+      '<div class="article-title-wrap">' + title + '</div>' +
+      '<div class="article-meta">' +
+      '<img src="' + avatarUrl + '" alt="" class="meta-avatar" loading="lazy" />' +
+      '<span class="meta-author">' + (r.author || '') + '</span>' +
+      '<span class="meta-time">收藏于 ' + (r.savedDate || '').substring(5) + ' · 更新于 ' + (r.tweetDate || '').substring(5) + '</span>' +
+      '</div>' + statsHtml + '</a></div>' +
+      '<div class="swipe-actions">' +
+      '<button type="button" class="swipe-btn pin" data-action="pin">' + (r.pinned ? '取消置顶' : '置顶') + '</button>' +
+      '<button type="button" class="swipe-btn read" data-action="' + (r.unread ? 'read' : 'unread') + '">' + (r.unread ? '标为已读' : '标为未读') + '</button>' +
+      (r.tweetUrl ? '<button type="button" class="swipe-btn source" data-action="source">原文</button>' : '') +
+      '<button type="button" class="swipe-btn delete" data-action="delete">删除</button>' +
+      '</div></div></li>';
+  }).join('');
+  syncPendingButtons();
+}
+
+async function handleResultAction(e) {
+  var item = e.target.closest('.article-item');
+  var index = Number(item && item.getAttribute('data-index'));
+  var article = searchResults[index];
+  if (!article) return;
+
+  if (e.target.closest('.article-link')) {
+    if (article.unread) {
+      updateSearchResult(article.fileName, { unread: false });
+      var readBtn = item.querySelector('.swipe-btn.read');
+      if (readBtn) {
+        readBtn.setAttribute('data-action', 'unread');
+        readBtn.textContent = '标为未读';
+      }
+    }
+    return;
+  }
+
+  var btn = e.target.closest('.swipe-btn');
+  if (!btn) return;
+  e.preventDefault();
+  e.stopPropagation();
+  var action = btn.getAttribute('data-action');
+  if (action === 'source') {
+    window.open(article.tweetUrl, '_blank', 'noopener');
+    return;
+  }
+  if (pendingResultActions[article.fileName]) return;
+  if (action === 'delete' && !confirm('确定要删除这条推文吗？')) return;
+
+  pendingResultActions[article.fileName] = true;
+  syncPendingButtons();
+  try {
+    var body = { id: article.fileName };
+    if (action === 'pin') body.pin = !article.pinned;
+    var res = await fetch('/api/' + action, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var data = await res.json();
+    // 文章页会自动标已读，因此重复 read 按幂等成功处理。
+    if (!res.ok || (!data.success && action !== 'read')) throw new Error('action failed');
+    if (action === 'delete') {
+      searchResults = searchResults.filter(function(r) { return r.fileName !== article.fileName; });
+    } else if (action === 'pin') {
+      updateSearchResult(article.fileName, { pinned: data.pinned, pinnedAt: data.pinned ? Date.now() : 0 });
+    } else {
+      updateSearchResult(article.fileName, { unread: action === 'unread' });
+    }
+    // 保持搜索相关性顺序，只更新当前结果的状态。
+    renderSearchResults();
+  } catch (err) {
+    alert('操作失败，请重试');
+  } finally {
+    delete pendingResultActions[article.fileName];
+    syncPendingButtons();
+  }
+}
+
+document.getElementById('results').addEventListener('click', handleResultAction);
 
 /**
  * @param {{ recordHistory?: boolean }} opts
@@ -283,6 +418,7 @@ async function doSearch(opts) {
   var sugs = document.getElementById('suggestions');
   var section = document.getElementById('historySection');
   if (!q || q.length < 2) {
+    searchResults = [];
     results.innerHTML = q ? '<div class="empty">请输入至少 2 个字</div>' : '';
     if (sugs) sugs.style.display = '';
     if (section) section.style.display = '';
@@ -299,32 +435,10 @@ async function doSearch(opts) {
     // 仅确认搜索且请求成功后记录
     if (recordHistory) addHistory(q);
     if (section) section.style.display = 'none';
-    if (!data.results || data.results.length === 0) {
-      results.innerHTML = '<div class="empty">没有找到相关文章</div>';
-      return;
-    }
-    results.innerHTML = data.results.map(function(r) {
-      var title = r.title || r.fileName;
-      var avatarUrl = r.authorAvatar || ('https://unavatar.io/x/' + (r.authorHandle || ''));
-      var hasStats = Number(r.replies) > 0 || Number(r.retweets) > 0 || Number(r.likes) > 0;
-      var statsHtml = hasStats ? '<div class="article-stats">' +
-        '<span class="stat">' + ICONS.comment + '<span>' + (r.replies || 0) + '</span></span>' +
-        '<span class="stat">' + ICONS.repost + '<span>' + (r.retweets || 0) + '</span></span>' +
-        '<span class="stat">' + ICONS.like + '<span>' + (r.likes || 0) + '</span></span>' +
-        '</div>' : '';
-      return '<li class="article-item"><div class="item-row">' +
-        '<a class="article-link" href="/articles/' + r.fileName + '">' +
-        '<div class="article-title-wrap">' + title + '</div>' +
-        '<div class="article-meta">' +
-        '<img src="' + avatarUrl + '" alt="" class="meta-avatar" loading="lazy" />' +
-        '<span class="meta-author">' + (r.author || '') + '</span>' +
-        '<span class="meta-time">收藏于 ' + (r.savedDate || '').substring(5) + ' · 更新于 ' + (r.tweetDate || '').substring(5) + '</span>' +
-        '</div>' +
-        statsHtml +
-        '</a>' +
-        '</div></li>';
-    }).join('');
+    searchResults = data.results || [];
+    renderSearchResults();
   } catch(e) {
+    searchResults = [];
     results.innerHTML = '<div class="empty">搜索失败，请重试</div>';
   }
 }
@@ -379,6 +493,304 @@ async function loadSuggestions() {
   } catch {}
 }
 loadSuggestions();
+
+// ---- Mobile swipe handling (WeChat-style, same behavior as index) ----
+(function initSwipe() {
+  var DAMPING = 1.0;
+  var VERTICAL_RATIO = 1.2;
+  var TRANSITION_DURATION = 2500;
+  var TRANSITION_STYLE = 'transform 0.35s cubic-bezier(0.32, 0.72, 0, 1)';
+  var OVERSCROLL = 40;
+  var CLICK_THRESHOLD = 20;
+  var CLICK_TIME = 300;
+
+  var startX = 0, startY = 0, startTime = 0, startOffset = 0;
+  var currentX = 0, currentY = 0;
+  var activeSwipeContent = null, activeSwipeActions = null;
+  var isSwiping = false, isScrolling = false, isExpanded = false;
+  var actionsWidth = 0;
+  var expandedContent = null;
+  var desktopMedia = window.matchMedia('(min-width: 481px)');
+
+  function getTranslateX(el) {
+    var style = window.getComputedStyle(el).transform;
+    if (!style || style === 'none') return 0;
+    var match = style.match(/matrix(([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^)]+))/);
+    if (match) return parseFloat(match[6]);
+    var match3d = style.match(/matrix3d(([^)]+))/);
+    if (match3d) {
+      var values = match3d[1].split(',');
+      return values.length >= 13 ? parseFloat(values[12]) : 0;
+    }
+    return 0;
+  }
+
+  function setTranslateX(el, offset, withTransition) {
+    el.style.transition = withTransition ? TRANSITION_STYLE : 'none';
+    el.style.transform = 'translateX(' + offset + 'px)';
+  }
+
+  function hideSwipeActions(actions) {
+    if (!actions || actions._closing) return;
+    actions.style.transition = TRANSITION_STYLE;
+    void actions.offsetWidth;
+    actions.style.transform = 'translateX(100%)';
+    setTimeout(function() {
+      if (actions.style.transform === 'translateX(100%)') actions.style.display = 'none';
+    }, TRANSITION_DURATION);
+  }
+
+  function showSwipeActions(actions) {
+    if (!actions) return;
+    _cancelCloseAnim(actions);
+    actions.style.display = 'flex';
+    actions.style.transition = 'none';
+    actions.style.transform = 'translateX(100%)';
+    void actions.offsetWidth;
+  }
+
+  function _startCloseAnim(actions) {
+    if (!actions) return;
+    _cancelCloseAnim(actions);
+    actions._closing = true;
+    actions.style.display = 'flex';
+    // Safari 在 touchend 中可能不启动 CSS transition，延后到下一宏任务。
+    setTimeout(function() {
+      if (!actions._closing) return;
+      actions.style.transition = 'none';
+      actions.style.transform = 'translateX(0px)';
+      void actions.offsetWidth;
+      actions.style.transition = TRANSITION_STYLE;
+      actions.style.transform = 'translateX(100%)';
+      var tid;
+      var handler = function() {
+        clearTimeout(tid);
+        actions.removeEventListener('transitionend', handler);
+        if (!actions._closing) return;
+        actions._closing = false;
+        actions.style.display = 'none';
+      };
+      actions.addEventListener('transitionend', handler);
+      tid = setTimeout(handler, 400);
+    }, 0);
+  }
+
+  function _cancelCloseAnim(actions) {
+    if (actions) actions._closing = false;
+  }
+
+  function restoreActiveSwipe() {
+    var content = activeSwipeContent;
+    var actions = activeSwipeActions;
+    var wasExpanded = startOffset < -10;
+    if (content) setTranslateX(content, startOffset, true);
+    if (actions) {
+      if (wasExpanded) {
+        _cancelCloseAnim(actions);
+        actions.style.display = 'flex';
+        actions.style.transition = TRANSITION_STYLE;
+        actions.style.transform = 'translateX(0px)';
+      } else if (actions.style.display === 'flex') {
+        _startCloseAnim(actions);
+      }
+    }
+    expandedContent = wasExpanded ? content : null;
+    activeSwipeContent = null;
+    activeSwipeActions = null;
+    isSwiping = false;
+    isScrolling = false;
+    isExpanded = wasExpanded;
+    actionsWidth = 0;
+  }
+
+  function closeAllSwipes(force) {
+    force = force === true;
+    if (!force && isSwiping) return;
+    if (!force && expandedContent && getTranslateX(expandedContent) < -10) return;
+    expandedContent = null;
+    var wraps = document.querySelectorAll('.swipe-wrap');
+    for (var i = 0; i < wraps.length; i++) {
+      var content = wraps[i].querySelector('.swipe-content');
+      var actions = wraps[i].querySelector('.swipe-actions');
+      if (content) {
+        content.style.transition = force ? 'none' : TRANSITION_STYLE;
+        content.style.transform = '';
+      }
+      if (force) {
+        _cancelCloseAnim(actions);
+        if (actions) {
+          actions.style.transition = 'none';
+          actions.style.transform = 'translateX(100%)';
+          actions.style.display = 'none';
+        }
+      } else {
+        hideSwipeActions(actions);
+      }
+    }
+    activeSwipeContent = null;
+    activeSwipeActions = null;
+    isSwiping = false;
+    isScrolling = false;
+    isExpanded = false;
+    actionsWidth = 0;
+  }
+
+  function resetSwipesForViewport() {
+    closeAllSwipes(true);
+  }
+  if (desktopMedia.addEventListener) desktopMedia.addEventListener('change', resetSwipesForViewport);
+  else desktopMedia.addListener(resetSwipesForViewport);
+  window.addEventListener('orientationchange', resetSwipesForViewport);
+
+  document.addEventListener('click', function(e) {
+    if (e.target.closest('.swipe-actions')) return;
+    setTimeout(closeAllSwipes, 0);
+  });
+
+  document.addEventListener('touchstart', function(e) {
+    if (desktopMedia.matches) return;
+    var wrap = e.target.closest('.swipe-wrap');
+    if (!wrap) {
+      if (!expandedContent || !(getTranslateX(expandedContent) < -10)) closeAllSwipes();
+      return;
+    }
+    var content = wrap.querySelector('.swipe-content');
+    if (!content) return;
+    if (e.touches.length > 1) { restoreActiveSwipe(); return; }
+
+    var newActions = wrap.querySelector('.swipe-actions');
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    startTime = Date.now();
+    currentX = startX; currentY = startY;
+    isSwiping = true; isScrolling = false;
+
+    var currentOffset = getTranslateX(content);
+    startOffset = currentOffset;
+    isExpanded = currentOffset < -10;
+    actionsWidth = 0;
+
+    if (isExpanded && newActions) {
+      newActions.style.display = 'flex';
+      newActions.style.transition = 'none';
+      newActions.style.transform = 'translateX(0px)';
+    }
+
+    if (activeSwipeContent && activeSwipeContent !== content) {
+      var otherWrap = activeSwipeContent.closest('.swipe-wrap');
+      if (otherWrap) {
+        var otherContent = otherWrap.querySelector('.swipe-content');
+        var otherActions = otherWrap.querySelector('.swipe-actions');
+        if (otherContent) {
+          otherContent.style.transition = TRANSITION_STYLE;
+          otherContent.style.transform = '';
+        }
+        hideSwipeActions(otherActions);
+      }
+    }
+
+    activeSwipeContent = content;
+    activeSwipeActions = newActions;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function(e) {
+    if (!isSwiping || !activeSwipeContent) return;
+    if (e.touches.length > 1) { restoreActiveSwipe(); return; }
+
+    currentX = e.touches[0].clientX;
+    currentY = e.touches[0].clientY;
+    var deltaX = currentX - startX;
+    var deltaY = currentY - startY;
+
+    if (!isScrolling && Math.abs(deltaY) > Math.abs(deltaX) * VERTICAL_RATIO) {
+      restoreActiveSwipe();
+      return;
+    }
+    if (isScrolling) return;
+
+    if (!actionsWidth && Math.abs(deltaX) > 5 && activeSwipeActions) {
+      if (!isExpanded) showSwipeActions(activeSwipeActions);
+      actionsWidth = activeSwipeActions.offsetWidth || activeSwipeActions.scrollWidth || 200;
+    }
+    if (!actionsWidth) return;
+
+    var offset;
+    if (deltaX < 0) {
+      offset = isExpanded ? -actionsWidth + deltaX * DAMPING : deltaX * DAMPING;
+      if (offset < -actionsWidth) {
+        var over = offset + actionsWidth;
+        offset = -actionsWidth + over * 0.12;
+      }
+    } else if (deltaX > 0 && isExpanded) {
+      offset = -actionsWidth + deltaX * DAMPING;
+    } else {
+      return;
+    }
+
+    if (offset < -actionsWidth - OVERSCROLL) {
+      var over = offset + actionsWidth + OVERSCROLL;
+      offset = -actionsWidth - OVERSCROLL + over * 0.12;
+    }
+    if (offset > OVERSCROLL) offset = OVERSCROLL + (offset - OVERSCROLL) * 0.12;
+
+    setTranslateX(activeSwipeContent, offset, false);
+    if (activeSwipeActions && !(deltaX > 0 && isExpanded)) {
+      var btnOffset = Math.max(0, Math.min(actionsWidth, actionsWidth + offset));
+      activeSwipeActions.style.transition = 'none';
+      activeSwipeActions.style.transform = 'translateX(' + btnOffset + 'px)';
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', function() {
+    if (!activeSwipeContent) { isSwiping = false; isScrolling = false; return; }
+    if (!isSwiping) return;
+    if (!actionsWidth) { restoreActiveSwipe(); return; }
+    isSwiping = false;
+
+    var deltaX = currentX - startX;
+    var elapsed = Date.now() - startTime;
+    if (Math.abs(deltaX) <= CLICK_THRESHOLD && elapsed < CLICK_TIME) {
+      restoreActiveSwipe();
+      return;
+    }
+
+    var currentOffset = getTranslateX(activeSwipeContent);
+    var speed = elapsed > 0 ? Math.abs(deltaX) / elapsed : 0;
+    if (deltaX > 0) {
+      setTranslateX(activeSwipeContent, 0, true);
+      if (activeSwipeActions) _startCloseAnim(activeSwipeActions);
+      activeSwipeContent = null;
+      activeSwipeActions = null;
+      isExpanded = false;
+      expandedContent = null;
+    } else if (currentOffset <= -actionsWidth / 4 || speed > 0.5) {
+      setTranslateX(activeSwipeContent, -actionsWidth, true);
+      if (activeSwipeActions) {
+        _cancelCloseAnim(activeSwipeActions);
+        activeSwipeActions.style.transition = TRANSITION_STYLE;
+        activeSwipeActions.style.transform = 'translateX(0)';
+      }
+      isExpanded = true;
+      expandedContent = activeSwipeContent;
+    } else {
+      setTranslateX(activeSwipeContent, 0, true);
+      if (activeSwipeActions) _startCloseAnim(activeSwipeActions);
+      activeSwipeContent = null;
+      activeSwipeActions = null;
+      isExpanded = false;
+      expandedContent = null;
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchcancel', function() {
+    if (activeSwipeContent) restoreActiveSwipe();
+    else {
+      isSwiping = false;
+      isScrolling = false;
+      isExpanded = false;
+    }
+  }, { passive: true });
+})();
 
 // Initial render
 renderHistory();
