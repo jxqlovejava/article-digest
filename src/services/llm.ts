@@ -1,6 +1,7 @@
 import axios, { AxiosRequestConfig } from 'axios';
 import { Readable } from 'stream';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import { writeLlmUsage, type LlmTokenUsage } from './llm-usage';
 
 const LLM_BASE_URL = process.env.LLM_BASE_URL || 'https://api.deepseek.com';
 const LLM_API_KEY = process.env.LLM_API_KEY || '';
@@ -47,9 +48,39 @@ export interface ChatOptions {
   model?: string;
   /** Prefer pro for this call (QA with RAG) */
   preferPro?: boolean;
+  /** Logical caller recorded in data/llm-usage.jsonl. */
+  source?: string;
 }
 
 let enabled = !!LLM_API_KEY;
+const LLM_BILLING_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+let billingCooldownUntil = 0;
+
+export function isInsufficientBalanceError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as {
+    response?: { status?: number; data?: { error?: { code?: string; message?: string } } };
+    error?: { code?: string; message?: string };
+    code?: string;
+    message?: string;
+  };
+  if (candidate.response?.status === 402 || candidate.code === 'insufficient_balance') return true;
+  const code = candidate.response?.data?.error?.code || candidate.error?.code || '';
+  const message = candidate.response?.data?.error?.message || candidate.error?.message || candidate.message || '';
+  return code === 'insufficient_balance' || /insufficient[ _-]?balance|status code 402/i.test(message);
+}
+
+function activateBillingCooldown(err: unknown): boolean {
+  if (!isInsufficientBalanceError(err)) return false;
+  billingCooldownUntil = Date.now() + LLM_BILLING_COOLDOWN_MS;
+  return true;
+}
+
+function throwIfBillingCoolingDown(): void {
+  if (Date.now() < billingCooldownUntil) {
+    throw new Error('LLM insufficient balance; requests paused for 24h');
+  }
+}
 
 /**
  * Fresh agent per request — shared HttpsProxyAgent across concurrent streams
@@ -77,12 +108,19 @@ function axiosConfig(extra: AxiosRequestConfig = {}): AxiosRequestConfig {
 }
 
 export function isLlmEnabled(): boolean {
-  return enabled;
+  return enabled && Date.now() >= billingCooldownUntil;
 }
 
 function getErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+function recordUsage(model: string, usage: LlmTokenUsage | undefined, source?: string): void {
+  if (!usage || typeof usage !== 'object') return;
+  void writeLlmUsage({ model, usage, source: source || 'unknown' }).catch(err => {
+    console.warn('[llm] usage log failed:', err instanceof Error ? err.message : err);
+  });
 }
 
 /** Map axios/node abort noise → stable operator-facing messages. */
@@ -108,6 +146,9 @@ export function friendlyLlmError(err: unknown): string {
   }
   if (lower.includes('enotfound') || lower.includes('econnrefused') || lower.includes('network')) {
     return '无法连接模型服务，请检查网络或代理后重试';
+  }
+  if (lower.includes('402') || lower.includes('insufficient balance')) {
+    return '模型余额不足，已暂停请求 24 小时；充值后可重启服务恢复';
   }
   if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('api key')) {
     return '模型鉴权失败，请检查 LLM_API_KEY';
@@ -156,6 +197,7 @@ export async function chat(
   if (!LLM_API_KEY) {
     throw new Error('LLM_API_KEY not configured');
   }
+  throwIfBillingCoolingDown();
 
   const model = pickLlmModel(messages, options);
   const url = `${LLM_BASE_URL}/v1/chat/completions`;
@@ -186,13 +228,16 @@ export async function chat(
           timeout: LLM_TIMEOUT,
         })
       );
+      recordUsage(model, res.data?.usage, options.source);
       const content = extractMessageText(res.data?.choices?.[0] || {});
       if (content.length > 0) {
         return content;
       }
       throw new Error('Empty response from LLM');
     } catch (err) {
+      const billingCooldown = activateBillingCooldown(err);
       lastError = new Error(friendlyLlmError(err));
+      if (billingCooldown) break;
       if (attempt < LLM_MAX_RETRIES - 1) {
         const delay = Math.pow(2, attempt) * 1000;
         await new Promise(resolve => setTimeout(resolve, delay));
@@ -222,6 +267,7 @@ async function* chatStreamOnce(
     temperature: options.temperature ?? 0.3,
     max_tokens: options.maxTokens ?? 4096,
     stream: true,
+    stream_options: { include_usage: true },
     // Critical: default thinking=on with empty content for a long time → mid-stream aborts
     thinking: { type: LLM_THINKING_ENABLED ? 'enabled' : 'disabled' },
   };
@@ -247,6 +293,7 @@ async function* chatStreamOnce(
       })
     );
   } catch (err) {
+    activateBillingCooldown(err);
     throw new Error(friendlyLlmError(err));
   }
 
@@ -257,6 +304,7 @@ async function* chatStreamOnce(
   } catch { /* ignore */ }
 
   let buffer = '';
+  let usageRecorded = false;
   meta.yielded = 0;
   meta.sawDone = false;
   meta.finishReason = null;
@@ -278,11 +326,16 @@ async function* chatStreamOnce(
         try {
           const parsed = JSON.parse(data);
           if (parsed?.error) {
+            activateBillingCooldown(parsed);
             const msg =
               typeof parsed.error === 'string'
                 ? parsed.error
                 : parsed.error?.message || JSON.stringify(parsed.error);
             throw new Error(String(msg));
+          }
+          if (parsed?.usage && !usageRecorded) {
+            usageRecorded = true;
+            recordUsage(model, parsed.usage, options.source);
           }
           const choice = parsed?.choices?.[0] || {};
           if (choice.finish_reason) {
@@ -329,6 +382,7 @@ export async function* chatStream(
   if (!LLM_API_KEY) {
     throw new Error('LLM_API_KEY not configured');
   }
+  throwIfBillingCoolingDown();
 
   // Streaming defaults to Flash: Pro + large RAG was frequently mid-cut by proxy.
   // Caller can still force a model via options.model.

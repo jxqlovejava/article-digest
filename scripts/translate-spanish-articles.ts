@@ -206,6 +206,8 @@ async function main() {
   // ---- 探测 ----
   const candidates: { file: string; title: string }[] = [];
   for (const f of files) {
+    // 内嵌 hidden 子文章只作本地详情页，任何批量/单篇翻译都不消耗 token。
+    if (metaMap.get(f)?.hidden) continue;
     const html = fs.readFileSync(path.join(ARTICLES_DIR, f), 'utf-8');
     const title = (html.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/)?.[1] || '').trim();
     const c = extractContentInner(html);

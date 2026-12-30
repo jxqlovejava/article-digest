@@ -282,7 +282,7 @@ const DEFAULT_FEATURES = {
 } as Record<string, boolean>;
 
 /** Expand quoted tweets and no-comment retweets so saved pages show real content. */
-export async function expandQuoteOrRetweet(tweet: any, depth = 0): Promise<any> {
+export async function expandQuoteOrRetweet(tweet: any, depth = 0, signal?: AbortSignal): Promise<any> {
   if (depth > 1 || !tweet) return tweet;
 
   /** Try to resolve a link-card tweet (empty text, raw_text is a t.co URL) into article content. */
@@ -349,8 +349,8 @@ export async function expandQuoteOrRetweet(tweet: any, depth = 0): Promise<any> 
       try {
         const parsed = parseTweetUrl(q.url);
         if (parsed) {
-          const original = await fetchFromFxTwitter(parsed);
-          q = await expandQuoteOrRetweet(original, depth + 1);
+          const original = await fetchFromFxTwitter(parsed, signal);
+          q = await expandQuoteOrRetweet(original, depth + 1, signal);
         }
       } catch {
         // Keep the quote as-is; the card preview is still better than nothing.
@@ -478,8 +478,8 @@ export async function expandQuoteOrRetweet(tweet: any, depth = 0): Promise<any> 
         // Fallback: try FxTwitter with resolved URL if it points to another tweet.
         const parsed = parseTweetUrl(resolved);
         if (parsed) {
-          const original = await fetchFromFxTwitter(parsed);
-          const expandedOriginal = await expandQuoteOrRetweet(original, depth + 1);
+          const original = await fetchFromFxTwitter(parsed, signal);
+          const expandedOriginal = await expandQuoteOrRetweet(original, depth + 1, signal);
           return {
             ...tweet,
             text: expandedOriginal.text,
@@ -1250,13 +1250,14 @@ function parseArticleContent(article: any): { title: string; text: string; photo
   return { title, text, photos, videos };
 }
 
-async function fetchFromFxTwitter(parsed: ParsedTweetUrl): Promise<FetchedTweet> {
+async function fetchFromFxTwitter(parsed: ParsedTweetUrl, signal?: AbortSignal): Promise<FetchedTweet> {
   const apiUrl = getFxTwitterApiUrl(parsed.username, parsed.tweetId);
 
   const response = await axios.get<FxTwitterResponse>(apiUrl, {
     headers: { 'User-Agent': 'TweetArchive/1.0' },
     timeout: 15000,
     httpsAgent: getAgent(),
+    signal,
   });
 
   if (response.data.code !== 200 || !response.data.tweet) {
@@ -1364,16 +1365,17 @@ async function fetchFromFxTwitter(parsed: ParsedTweetUrl): Promise<FetchedTweet>
     };
   }
 
-  return expandQuoteOrRetweet(mergedTweet);
+  return expandQuoteOrRetweet(mergedTweet, 0, signal);
 }
 
-async function fetchFromJinaAi(parsed: ParsedTweetUrl): Promise<FetchedTweet> {
+async function fetchFromJinaAi(parsed: ParsedTweetUrl, signal?: AbortSignal): Promise<FetchedTweet> {
   const jinaUrl = `https://r.jina.ai/http://x.com/${parsed.username}/status/${parsed.tweetId}`;
 
   const response = await axios.get<string>(jinaUrl, {
     headers: { 'User-Agent': 'TweetArchive/1.0', 'X-Return-Format': 'markdown' },
     timeout: 20000,
     httpsAgent: getAgent(),
+    signal,
   });
 
   const rawText = response.data;
@@ -1403,13 +1405,14 @@ async function fetchFromJinaAi(parsed: ParsedTweetUrl): Promise<FetchedTweet> {
   };
 }
 
-async function fetchFromOembed(parsed: ParsedTweetUrl): Promise<FetchedTweet> {
+async function fetchFromOembed(parsed: ParsedTweetUrl, signal?: AbortSignal): Promise<FetchedTweet> {
   const oembedUrl = `https://publish.twitter.com/oembed?url=${encodeURIComponent(parsed.originalUrl)}&omit_script=true`;
 
   const response = await axios.get<{ html: string; author_name: string; url?: string }>(oembedUrl, {
     headers: { 'User-Agent': 'TweetArchive/1.0' },
     timeout: 15000,
     httpsAgent: getAgent(),
+    signal,
   });
 
   const html = response.data.html || '';
@@ -1728,12 +1731,18 @@ export async function maybeMergeAuthorComments(tweet: FetchedTweet): Promise<Fet
   }
 }
 
-export async function fetchTweet(parsed: ParsedTweetUrl): Promise<FetchedTweet> {
+export interface FetchTweetOptions {
+  signal?: AbortSignal;
+}
+
+export async function fetchTweet(parsed: ParsedTweetUrl, options: FetchTweetOptions = {}): Promise<FetchedTweet> {
+  const { signal } = options;
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Fetch aborted');
   const errors: string[] = [];
   let fxStats: Partial<FetchedTweet> | null = null;
 
   try {
-    const tweet = await fetchFromFxTwitter(parsed);
+    const tweet = await fetchFromFxTwitter(parsed, signal);
     if (tweet.text && tweet.text.trim().length > 10) {
       return await maybeMergeAuthorComments(tweet);
     }
@@ -1747,12 +1756,13 @@ export async function fetchTweet(parsed: ParsedTweetUrl): Promise<FetchedTweet> 
     };
     errors.push(`FxTwitter: returned empty text, falling back`);
   } catch (err) {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : err;
     const msg = err instanceof Error ? err.message : String(err);
     errors.push(`FxTwitter: ${msg}`);
   }
 
   try {
-    const tweet = await fetchFromJinaAi(parsed);
+    const tweet = await fetchFromJinaAi(parsed, signal);
     if (fxStats) {
       tweet.likes = fxStats.likes || 0;
       tweet.retweets = fxStats.retweets || 0;
@@ -1769,12 +1779,13 @@ export async function fetchTweet(parsed: ParsedTweetUrl): Promise<FetchedTweet> 
     }
     return tweet;
   } catch (err) {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : err;
     const msg = err instanceof Error ? err.message : String(err);
     errors.push(`Jina AI: ${msg}`);
   }
 
   try {
-    const tweet = await fetchFromOembed(parsed);
+    const tweet = await fetchFromOembed(parsed, signal);
     if (fxStats) {
       tweet.likes = fxStats.likes || 0;
       tweet.retweets = fxStats.retweets || 0;
@@ -1783,6 +1794,7 @@ export async function fetchTweet(parsed: ParsedTweetUrl): Promise<FetchedTweet> 
     }
     return tweet;
   } catch (err) {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : err;
     const msg = err instanceof Error ? err.message : String(err);
     errors.push(`oEmbed: ${msg}`);
   }

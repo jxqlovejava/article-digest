@@ -83,7 +83,7 @@ async function llm(system: string, user: string, maxTokens: number): Promise<str
   return chat([
     { role: 'system', content: system },
     { role: 'user', content: user },
-  ], { temperature: 0.2, maxTokens, preferPro: true });
+  ], { temperature: 0.2, maxTokens, preferPro: true, source: 'translate' });
 }
 
 /** LLM 拒绝/道歉输出检测(如"抱歉,我无法访问该链接的内容")。

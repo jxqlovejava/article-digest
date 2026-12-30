@@ -25,6 +25,10 @@ export function parseTweetUrl(url: string): ParsedTweetUrl | null {
   return null;
 }
 
+export function extractTweetStatusId(url: string): string | null {
+  return parseTweetUrl(url)?.tweetId || null;
+}
+
 export function getFxTwitterApiUrl(username: string, tweetId: string): string {
   return `https://api.fxtwitter.com/${username}/status/${tweetId}`;
 }

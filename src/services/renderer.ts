@@ -15,6 +15,13 @@ import type { ArticleTopicRef } from './topics';
 import { normalizeScrapedText, normalizeAuthorField, normalizeTitle } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
 import { translateMarkdown, isNonChinese, markdownInlineToHtml, normalizeStylizedText } from './translate';
+import { extractTweetStatusId } from '../utils/url';
+import { isLlmEnabled } from './llm';
+import {
+  shouldAttemptTranslation,
+  translationSourceFingerprint,
+  type TranslationAttemptMeta,
+} from '../utils/translation-policy';
 
 // ---- Marked setup ----
 const markedRenderer = new Renderer();
@@ -53,16 +60,23 @@ function getDownloadAgent() {
 
 /** Download with proxy first, then retry without proxy as fallback.
  *  unavatar.io / Cloudflare CDN often works direct even when proxy is unstable. */
-async function downloadWithFallback(url: string, timeout = 15000): Promise<{ data: Buffer; contentType: string }> {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error ? signal.reason : new Error('Archive task aborted');
+}
+
+async function downloadWithFallback(url: string, timeout = 15000, signal?: AbortSignal): Promise<{ data: Buffer; contentType: string }> {
   const agents = [getDownloadAgent(), undefined]; // proxy first, then direct
   let lastErr: any;
   for (const agent of agents) {
+    throwIfAborted(signal);
     try {
       const res = await axios.get(url, {
         responseType: 'arraybuffer',
         timeout,
         maxRedirects: 5,
         httpsAgent: agent,
+        signal,
         headers: { 'User-Agent': 'TweetArchive/1.0' },
       });
       return { data: Buffer.from(res.data), contentType: String(res.headers['content-type'] || '') };
@@ -1461,7 +1475,7 @@ function updateThemeIcon() {
 
 // ---- Meta & Index ----
 
-interface ArticleMeta {
+interface ArticleMeta extends TranslationAttemptMeta {
   fileName: string;
   title: string;
   author: string;
@@ -2881,7 +2895,7 @@ function updateThemeIcon() {
 </html>`;
 }
 
-async function downloadAvatar(url: string, basePath: string): Promise<string | null> {
+async function downloadAvatar(url: string, basePath: string, signal?: AbortSignal): Promise<string | null> {
   // Check if already exists (any extension)
   const dir = path.dirname(basePath);
   const base = path.basename(basePath);
@@ -2891,7 +2905,7 @@ async function downloadAvatar(url: string, basePath: string): Promise<string | n
   }
 
   try {
-    const { data, contentType } = await downloadWithFallback(url);
+    const { data, contentType } = await downloadWithFallback(url, 15000, signal);
 
     let ext = '.jpg';
     if (contentType.includes('image/png')) ext = '.png';
@@ -2902,6 +2916,7 @@ async function downloadAvatar(url: string, basePath: string): Promise<string | n
     fs.writeFileSync(finalPath, data);
     return finalPath;
   } catch (err) {
+    throwIfAborted(signal);
     console.error(`[avatar] Failed to download ${url}:`, err instanceof Error ? err.message : err);
     return null;
   }
@@ -3020,16 +3035,18 @@ function mediaContentType(fileName: string): string {
   return map[ext] || 'application/octet-stream';
 }
 
-export async function downloadFile(url: string, destPath: string, referer?: string): Promise<void> {
+export async function downloadFile(url: string, destPath: string, referer?: string, signal?: AbortSignal): Promise<void> {
   // 长视频走代理可能下几十分钟,中途断流在所难免:保留半成品,下一轮 Range 续传
   const MAX_ATTEMPTS = 5;
   let lastErr: unknown;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    throwIfAborted(signal);
     try {
-      await downloadOnce(url, destPath, referer);
+      await downloadOnce(url, destPath, referer, signal);
       return;
     } catch (err) {
       lastErr = err;
+      throwIfAborted(signal);
       // 非媒体响应(403 HTML 等)重试无意义,直接抛
       if (err instanceof Error && err.message.startsWith('Not a media file')) throw err;
       if (attempt < MAX_ATTEMPTS) {
@@ -3044,7 +3061,8 @@ export async function downloadFile(url: string, destPath: string, referer?: stri
   throw lastErr;
 }
 
-async function downloadOnce(url: string, destPath: string, referer?: string): Promise<void> {
+async function downloadOnce(url: string, destPath: string, referer?: string, signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
   // Feishu/Lark CDN often requires browser-like UA + Referer, otherwise returns 403 HTML.
   // WeChat mmbiz CDN also prefers a page Referer.
   let ref = referer || '';
@@ -3073,16 +3091,19 @@ async function downloadOnce(url: string, destPath: string, referer?: string): Pr
   let response;
   let lastErr: any;
   for (const agent of [getDownloadAgent(), undefined]) {
+    throwIfAborted(signal);
     try {
       response = await axios.get(url, {
         responseType: 'stream',
         timeout: 30000,
         maxRedirects: 5,
         httpsAgent: agent,
+        signal,
         headers: agent ? headers : { ...headers, Referer: headers.Referer || undefined },
       });
       break;
     } catch (err) {
+      throwIfAborted(signal);
       lastErr = err;
     }
   }
@@ -3117,13 +3138,21 @@ async function downloadOnce(url: string, destPath: string, referer?: string): Pr
     const cleanup = (err: Error) => {
       clearTimeout(timer);
       clearTimeout(totalTimer);
+      signal?.removeEventListener('abort', onAbort);
       file.destroy();
       reject(err); // 半成品保留,由外层决定是否续传/删除
+    };
+    const onAbort = () => {
+      const err = signal?.reason instanceof Error ? signal.reason : new Error('Download aborted');
+      response.data.destroy(err);
+      cleanup(err);
     };
     const onStall = () => cleanup(new Error('Download stalled (60s no data)'));
     const onTotal = () => cleanup(new Error('Download exceeded 5min total'));
     let timer = setTimeout(onStall, STALL_MS);
     const totalTimer = setTimeout(onTotal, TOTAL_MS);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
     response.data.on('data', () => {
       clearTimeout(timer);
       timer = setTimeout(onStall, STALL_MS);
@@ -3132,6 +3161,12 @@ async function downloadOnce(url: string, destPath: string, referer?: string): Pr
     response.data.pipe(file);
     file.on('finish', () => {
       clearTimeout(timer);
+      clearTimeout(totalTimer);
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) {
+        cleanup(signal.reason instanceof Error ? signal.reason : new Error('Download aborted'));
+        return;
+      }
       file.close();
       // 校验总大小,不符说明续传衔接出错——删掉重来,不交付残件
       if (!Number.isNaN(expectedTotal)) {
@@ -3218,8 +3253,12 @@ export function isTweetChanged(tweetId: string, tweet: FetchedTweet): boolean {
   );
 }
 
-export async function saveTweet(tweet: FetchedTweet): Promise<string> {
-  return saveTweetInternal(tweet, true);
+export interface SaveTweetOptions {
+  signal?: AbortSignal;
+}
+
+export async function saveTweet(tweet: FetchedTweet, options: SaveTweetOptions = {}): Promise<string> {
+  return saveTweetInternal(tweet, true, false, options.signal);
 }
 
 /**
@@ -3285,7 +3324,8 @@ function mergeEmbeddedArticle(main: FetchedTweet, embedded: FetchedTweet): Fetch
   };
 }
 
-async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden = false): Promise<string> {
+async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden = false, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal);
   ensureDirs();
   // Defense in depth: every source path normalizes before disk / meta write
   tweet = normalizeTweetFields(tweet);
@@ -3305,10 +3345,12 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
       if (/^[.…\w-]/.test(after)) continue;
       embeddedUrls.add(m[0]);
     }
-    // Skip the tweet's own URL
-    if (tweet.url) {
-      const selfMatch = tweet.url.match(/^(https?:\/\/[^/]+\/[^/]+\/status\/\d+)/);
-      if (selfMatch) embeddedUrls.delete(selfMatch[0]);
+    // Skip the tweet's own URL, regardless of canonical vs i/status spelling.
+    const selfStatusId = tweet.url ? extractTweetStatusId(tweet.url) : null;
+    if (selfStatusId) {
+      for (const url of embeddedUrls) {
+        if (extractTweetStatusId(url) === selfStatusId) embeddedUrls.delete(url);
+      }
     }
     if (embeddedUrls.size === 1) {
       // 恰好 1 个引用 → 内联展开全文,不单独建档、不进列表
@@ -3319,10 +3361,11 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
         const parsed = parseTweetUrl(onlyUrl);
         if (parsed) {
           console.log('[auto-archive] Inline-expanding single embedded tweet:', onlyUrl);
-          const embeddedTweet = await fetchTweet(parsed);
+          const embeddedTweet = await fetchTweet(parsed, { signal });
           tweet = mergeEmbeddedArticle(tweet, embeddedTweet);
         }
       } catch (err) {
+        throwIfAborted(signal);
         console.error('[auto-archive] Inline-expand failed for', onlyUrl, ':', err instanceof Error ? err.message : err);
       }
     } else if (embeddedUrls.size > 1) {
@@ -3330,17 +3373,21 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
       const { parseTweetUrl } = require('../utils/url');
       const { fetchTweet } = require('./fetcher');
       const existingMeta = loadMeta();
+      const existingStatusIds = new Set(
+        existingMeta.map(em => extractTweetStatusId(em.tweetUrl || '')).filter((id): id is string => !!id),
+      );
       for (const url of embeddedUrls) {
-        if (existingMeta.some(em => em.tweetUrl === url)) continue;
         try {
           const parsed = parseTweetUrl(url);
-          if (!parsed) continue;
+          if (!parsed || existingStatusIds.has(parsed.tweetId)) continue;
           console.log('[auto-archive] Fetching embedded tweet:', url);
-          const embeddedTweet = await fetchTweet(parsed);
+          const embeddedTweet = await fetchTweet(parsed, { signal });
           // Save without recursive auto-archive (depth 1); hidden sub-article
-          await saveTweetInternal(embeddedTweet, false, true);
+          await saveTweetInternal(embeddedTweet, false, true, signal);
+          existingStatusIds.add(parsed.tweetId);
           console.log('[auto-archive] Saved hidden embedded tweet:', url);
         } catch (err) {
+          throwIfAborted(signal);
           console.error('[auto-archive] Failed for', url, ':', err instanceof Error ? err.message : err);
         }
       }
@@ -3354,7 +3401,10 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
   // generateWebPageId switched to full base64, an existing short-id file for
   // this URL must be overwritten, not shadowed by a new long-id file.
   if (tweet.url) {
-    const existingByUrl = loadMeta().find(m => m.tweetUrl === tweet.url);
+    const tweetStatusId = extractTweetStatusId(tweet.url);
+    const existingByUrl = loadMeta().find(m =>
+      m.tweetUrl === tweet.url || (!!tweetStatusId && extractTweetStatusId(m.tweetUrl || '') === tweetStatusId),
+    );
     if (existingByUrl && existingByUrl.fileName) {
       const existingBase = existingByUrl.fileName.replace(/\.html$/, '');
       if (existingBase && existingBase.startsWith(baseName + '_')) {
@@ -3374,9 +3424,9 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     const avatarBasePath = path.join(AVATARS_DIR, avatarBaseName);
     // Try original URL first (direct pbs.twimg.com via proxy), then unavatar fallback
     const downloadUrl = tweet.author.original_avatar_url || tweet.author.avatar_url;
-    let avatarLocalPath = await downloadAvatar(downloadUrl, avatarBasePath);
+    let avatarLocalPath = await downloadAvatar(downloadUrl, avatarBasePath, signal);
     if (!avatarLocalPath && tweet.author.original_avatar_url) {
-      avatarLocalPath = await downloadAvatar(tweet.author.avatar_url, avatarBasePath);
+      avatarLocalPath = await downloadAvatar(tweet.author.avatar_url, avatarBasePath, signal);
     }
     if (avatarLocalPath) {
       const avatarRelative = '../avatars/' + path.basename(avatarLocalPath);
@@ -3427,7 +3477,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     }
 
     try {
-      await downloadFile(photo.url, imgPath, imgReferer);
+      await downloadFile(photo.url, imgPath, imgReferer, signal);
       // Detect real type if extension was wrong and file is tiny/empty error page
       if (fs.existsSync(imgPath) && fs.statSync(imgPath).size < 200) {
         // likely HTML error body; drop and keep remote URL fallback
@@ -3438,6 +3488,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
       const fixed = ensureImageExtMatchesContent(imgPath);
       localImagePaths[i] = await tryUploadMediaToCos(fixed, 'image') || '../images/' + path.basename(fixed);
     } catch (err) {
+      throwIfAborted(signal);
       console.error(`[save] Failed to download image ${i}: ${photo.url} — ${err instanceof Error ? err.message : err}`);
     }
   };
@@ -3451,6 +3502,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     }
   }
   await Promise.allSettled(running);
+  throwIfAborted(signal);
 
   // Try to download videos (best-effort via proxy); skip if already exists
   // Videos are typically few (1-3) but large; light concurrency helps.
@@ -3465,9 +3517,10 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
       return;
     }
     try {
-      await downloadFile(video.url, vidPath);
+      await downloadFile(video.url, vidPath, undefined, signal);
       localVideoPaths[i] = (await tryUploadMediaToCos(vidPath, 'video')) || '../videos/' + vidFileName;
     } catch (err) {
+      throwIfAborted(signal);
       console.error(`[save] Failed to download video ${i}: ${video.url} — ${err instanceof Error ? err.message : err}`);
     }
   };
@@ -3482,6 +3535,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     }
     await Promise.allSettled(running);
   }
+  throwIfAborted(signal);
 
   // 保存原文 markdown 备份(用于后续异步翻译)
   if (tweet.sourceType !== 'wechat' && isNonChinese(tweet.text.replace(/<[^>]+>/g, ''))) {
@@ -3493,6 +3547,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
   }
 
   const html = renderTweetHtml(tweet, localImagePaths, allImageUrls, allVideoUrls, localVideoPaths);
+  throwIfAborted(signal);
   fs.writeFileSync(htmlPath, html, 'utf-8');
 
   const meta = loadMeta();
@@ -3523,6 +3578,10 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     likes: tweet.likes,
     retweets: tweet.retweets,
     replies: tweet.replies,
+    titleTranslateAttemptedAt: existing?.titleTranslateAttemptedAt,
+    translationSourceFingerprint: existing?.translationSourceFingerprint,
+    translationAttemptedAt: existing?.translationAttemptedAt,
+    translationLastStatus: existing?.translationLastStatus,
   };
   if (existingIndex >= 0) { meta[existingIndex] = metaEntry; }
   else { meta.push(metaEntry); }
@@ -3561,12 +3620,11 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
 
   await rebuildIndex();
 
-  // 统一触发外文翻译:无论主推文、嵌入推文(hidden 子文章)还是网页,
-  // 只要原文非中文就异步翻译。此前 auto-archive 直接调 saveTweetInternal
-  // 绕过了 server.ts 的翻译触发,导致隐藏子文章保持英文(历史 bug)。
+  // 只翻译用户主动收藏的可见文章。多个引用产生的 hidden 子文章仅作本地链接
+  // 详情页，不做正文/标题翻译，避免一篇主文触发数十次子文章 LLM 调用。
   // 标题独立检测:双语推文(中文引子+外文原文)正文占比判"中文",但标题可能纯
   // 外文——不触发翻译则标题永不中文化(jexchan_2122499763778335098 标题漏翻 bug)
-  if (tweet.sourceType !== 'wechat'
+  if (!hidden && tweet.sourceType !== 'wechat'
     && (isNonChinese(tweet.text.replace(/<[^>]+>/g, '')) || isNonChinese(metaEntry.title))) {
     translateArticleContent(htmlFileName).catch(err =>
       console.error(`[async-translate] ${htmlFileName}:`, err instanceof Error ? err.message : err));
@@ -3626,11 +3684,20 @@ export function getVideosDir(): string {
 
 // ---- 异步翻译(保存后后台跑,不阻塞响应) ----
 
+function patchTranslationMeta(htmlFileName: string, patch: Partial<ArticleMeta>): void {
+  const meta = loadMeta();
+  if (!meta.some(m => m.fileName === htmlFileName)) return;
+  saveMeta(meta.map(m => m.fileName === htmlFileName ? { ...m, ...patch } : m));
+}
+
 /**
  * 对已保存的文章进行异步翻译:用 tag-split 替换 article-content 内纯文本,不动 HTML 标签。
  * 翻译后更新 HTML 标题、meta.json、重建索引。
  */
-export async function translateArticleContent(htmlFileName: string): Promise<void> {
+async function translateArticleContentInner(htmlFileName: string): Promise<void> {
+  const articleMeta = loadMeta().find(m => m.fileName === htmlFileName);
+  // 最后一道成本防线：隐藏内嵌文章无论由保存、补偿扫描还是直调触发都不翻译。
+  if (articleMeta?.hidden) return;
   const p = path.join(ARTICLES_DIR, htmlFileName);
   if (!fs.existsSync(p)) return;
 
@@ -3651,6 +3718,22 @@ export async function translateArticleContent(htmlFileName: string): Promise<voi
   const bodyNonChinese = isNonChinese(checkText);
   const titleNonChinese = isNonChinese(stripTags(origTitle));
   if (!bodyNonChinese && !titleNonChinese) return;
+  const contentRe = /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/;
+  const sourceBody = fs.existsSync(origPath)
+    ? checkText
+    : contentRe.exec(rawHtml)?.[2] || checkText;
+  const sourceFingerprint = translationSourceFingerprint(sourceBody, stripTags(origTitle));
+  const previousAttempt = articleMeta;
+  const attemptedAt = Math.floor(Date.now() / 1000);
+  if (!shouldAttemptTranslation(previousAttempt, sourceFingerprint, attemptedAt)) return;
+  // Persist before awaiting the LLM: a process restart gets a short failure
+  // backoff instead of immediately restarting the same potentially expensive work.
+  patchTranslationMeta(htmlFileName, {
+    translationSourceFingerprint: sourceFingerprint,
+    translationAttemptedAt: attemptedAt,
+    translationLastStatus: 'failed',
+  });
+  let translationFailed = !isLlmEnabled();
   if (bodyNonChinese) console.log(`[async-translate] starting ${htmlFileName}`);
 
   // ---- tag-split helper (same as translate-foreign-articles.ts) ----
@@ -3703,7 +3786,6 @@ type TextSeg = Extract<Seg, { tag: false }>;
 
   // ---- 1. 读 HTML, 定位 article-content(仅正文非中文时) ----
   let html = rawHtml;
-  const contentRe = /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/;
   const cm = bodyNonChinese ? contentRe.exec(html) : null;
   if (bodyNonChinese && !cm) {
     console.log(`[async-translate] ${htmlFileName} no content div`);
@@ -3755,18 +3837,22 @@ type TextSeg = Extract<Seg, { tag: false }>;
       };
 
       const out = await translateMarkdown(numbered).catch((e: unknown) => {
+        translationFailed = true;
         console.error(`[async-translate] batch fail: ${e instanceof Error ? e.message : e}`);
         return null;
       });
+      if (!out?.translated) translationFailed = true;
       let changed = out?.translated ? parseAndApply(out.text) : 0;
       // 返回了却没解析出有效译文(编号漂移/LLM 复读原文)→ 重试一次
       if (changed === 0) {
         console.log(`[async-translate] ${htmlFileName} batch produced no change, retry once`);
         await new Promise(r => setTimeout(r, 600));
         const retry = await translateMarkdown(numbered).catch((e: unknown) => {
+          translationFailed = true;
           console.error(`[async-translate] batch retry fail: ${e instanceof Error ? e.message : e}`);
           return null;
         });
+        if (!retry?.translated) translationFailed = true;
         if (retry?.translated) parseAndApply(retry.text);
       }
       await new Promise(r => setTimeout(r, 200));
@@ -3795,10 +3881,24 @@ type TextSeg = Extract<Seg, { tag: false }>;
       }
     } catch (e) {
       titleAttemptFailed = true;
+      translationFailed = true;
       console.error(`[async-translate] title translate failed: ${e instanceof Error ? e.message : e}`);
     }
   }
   if (!newTitle) newTitle = normalizeTitle(origTitle).substring(0, 80);
+
+  const bodyChanged = !!cm && newInner !== innerOrig;
+  const titleChanged = !!newTitle && newTitle !== stripTags(origTitle);
+  translationFailed = translationFailed || !isLlmEnabled();
+  if (!bodyChanged && !titleChanged) {
+    patchTranslationMeta(htmlFileName, {
+      translationSourceFingerprint: sourceFingerprint,
+      translationAttemptedAt: attemptedAt,
+      translationLastStatus: translationFailed ? 'failed' : 'no-change',
+      ...(titleAttemptFailed ? { titleTranslateAttemptedAt: attemptedAt } : {}),
+    });
+    return;
+  }
 
   // LLM 等待期间，主题 chips、迁移脚本等可能已更新同一文件。不能把开始时读入的
   // rawHtml 整篇写回，否则会覆盖这些并发补丁；只把译文和标题应用到最新 HTML。
@@ -3821,19 +3921,25 @@ type TextSeg = Extract<Seg, { tag: false }>;
   // ---- 5. 更新 meta ----
   const meta = loadMeta();
   const entry = meta.find(m => m.fileName === htmlFileName);
-  const titleChanged = !!newTitle && newTitle !== stripTags(origTitle);
-  if (entry && (newTitle || titleAttemptFailed)) {
-    if (newTitle) entry.title = newTitle;
-    // contentKey 只在正文被翻译时重写;标题-only 场景不动(原值来自 tweet.text)
-    if (cm) entry.contentKey = stripTags(newInner).substring(0, 200);
-    if (titleAttemptFailed) entry.titleTranslateAttemptedAt = Math.floor(Date.now() / 1000);
-    saveMeta(meta);
+  if (entry) {
+    const updated: ArticleMeta = {
+      ...entry,
+      title: newTitle || entry.title,
+      // contentKey 只在正文被翻译时重写;标题-only 场景不动(原值来自 tweet.text)
+      ...(bodyChanged ? { contentKey: stripTags(newInner).substring(0, 200) } : {}),
+      ...(titleAttemptFailed ? { titleTranslateAttemptedAt: attemptedAt } : {}),
+      // 标题已改写时同步指纹，否则下一轮会把译文标题误判为源文变化并重跑正文。
+      translationSourceFingerprint: translationSourceFingerprint(sourceBody, stripTags(newTitle || origTitle)),
+      translationAttemptedAt: attemptedAt,
+      translationLastStatus: translationFailed ? 'failed' : 'success',
+    };
+    saveMeta(meta.map(m => m.fileName === htmlFileName ? updated : m));
   }
 
   await rebuildIndex();
 
   // 翻译后回写搜索索引:标题/正文已是中文,旧 FTS 仍是翻译前的外文,导致中文搜不到
-  if (cm || titleChanged) {
+  if (bodyChanged || titleChanged) {
     try {
       const bodyInner = cm ? newInner
         : (/((?:<div class="article-content">)[\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/.exec(html) || [])[1] || '';
@@ -3896,7 +4002,7 @@ type TextSeg = Extract<Seg, { tag: false }>;
 
   // 翻译完成 → 基于中文正文 force 重新生成摘要(外文文章保存时跳过,等此刻)
   // 标题-only 场景不重生成:摘要在保存时已按中文引子生成过
-  if (cm) {
+  if (bodyChanged) {
     generateArticleSummary(htmlFileName, { force: true }).then(summary => {
       // 翻译完成 → 摘要按中文正文重生成 → force 重指派主题(旧指派 move 语义自动摘除)
       if (summary) {
@@ -3910,6 +4016,19 @@ type TextSeg = Extract<Seg, { tag: false }>;
   } else if (titleChanged) {
     console.log(`[async-translate] ${htmlFileName} title → zh: ${newTitle}`);
   }
+}
+
+const translationFlights = new Map<string, Promise<void>>();
+
+/** Save-triggered and compensation translations for one file always share work. */
+export function translateArticleContent(htmlFileName: string): Promise<void> {
+  const existing = translationFlights.get(htmlFileName);
+  if (existing) return existing;
+  const promise = translateArticleContentInner(htmlFileName).finally(() => {
+    if (translationFlights.get(htmlFileName) === promise) translationFlights.delete(htmlFileName);
+  });
+  translationFlights.set(htmlFileName, promise);
+  return promise;
 }
 
 /** 提取文章 h1 标题纯文本(标题独立翻译检测用,补偿扫描/翻译管道共用) */
@@ -3944,6 +4063,9 @@ export async function scanUntranslatedArticles(): Promise<{ scanned: number; tra
   const metaAll = loadMeta();
   const candidates: string[] = [];
   for (const f of files) {
+    const mEntry = metaAll.find(x => x.fileName === f);
+    // 隐藏内嵌子文章只提供本地详情链接，翻译没有列表/搜索收益，直接跳过。
+    if (mEntry?.hidden) continue;
     // 直接以正文是否仍为外文为准,不要求 .orig.md——该备份机制晚于早期文章,
     // 无备份的外文老文(如 180 篇被批量脚本回滚事故波及的)会永远漏检
     try {
@@ -3954,7 +4076,6 @@ export async function scanUntranslatedArticles(): Promise<{ scanned: number; tra
       // titleTranslateAttemptedAt)防不可译纯外文标题每轮扫描空烧 LLM。
       // 与保存触发同政策:wechat 源不参与翻译链路
       if (isNonChinese(extractArticleTitleText(html))) {
-        const mEntry = metaAll.find(x => x.fileName === f);
         if (mEntry?.sourceType !== 'wechat') {
           const attemptedAt = (mEntry?.titleTranslateAttemptedAt || 0) * 1000;
           if (!attemptedAt || Date.now() - attemptedAt > 24 * 3600 * 1000) candidates.push(f);

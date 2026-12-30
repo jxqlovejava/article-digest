@@ -87,7 +87,7 @@ export async function generateArticleSummary(
     raw = await chat([
       { role: 'system', content: loadSummaryPrompt() },
       { role: 'user', content: `标题：${entry.title}\n\n正文：\n${input}` },
-    ], { temperature: 0.2, maxTokens: 512 });
+    ], { temperature: 0.2, maxTokens: 512, source: 'summary' });
   } catch (err) {
     console.error(`[summary] LLM call failed for ${fileName}:`, err instanceof Error ? err.message : err);
     return null;

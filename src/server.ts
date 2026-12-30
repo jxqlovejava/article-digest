@@ -2,7 +2,8 @@ import fs from 'fs';
 import express from 'express';
 import path from 'path';
 import { rateLimit } from 'express-rate-limit';
-import { parseTweetUrl } from './utils/url';
+import { extractTweetStatusId, parseTweetUrl } from './utils/url';
+import { KeyedSingleFlight, withTimeout } from './utils/async';
 import { fetchTweet, fetchWechatArticle, fetchWebPage, fetchBookmarks, fetchLikes } from './services/fetcher';
 import { saveTweet, isTweetChanged, togglePin, markRead, markUnread, deleteArticle, getPublicDir, getArticlesDir, getImagesDir, getVideosDir, getAvatarsDir, loadMeta, loadBlockedUrls } from './services/renderer';
 import { searchArticles } from './services/search';
@@ -172,7 +173,7 @@ export function createServer(): express.Express {
             text: article.text.substring(0, 100) + (article.text.length > 100 ? '...' : ''),
           },
         });
-        // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
+        // 异步翻译已由 saveTweetInternal 统一触发(仅可见文章；hidden 内嵌子文章不翻译)
         return;
       } catch (err) {
         console.error('[archive] Web page fetch error:', err);
@@ -205,7 +206,7 @@ export function createServer(): express.Express {
           text: tweet.text.substring(0, 100) + (tweet.text.length > 100 ? '...' : ''),
         },
       });
-      // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
+      // 异步翻译已由 saveTweetInternal 统一触发(仅可见文章；hidden 内嵌子文章不翻译)
     } catch (err) {
       console.error('[archive] Error:', err);
       const message = err instanceof Error ? err.message : 'Unknown error';
@@ -256,7 +257,11 @@ export function createServer(): express.Express {
       const meta = loadMeta();
       const blockedUrls = loadBlockedUrls();
       // 隐藏子文章不算已完成顶层同步；之后点赞/收藏时要重新保存为可见文章。
-      const knownUrls = new Set(meta.filter(m => !m.hidden).map(m => m.tweetUrl || ''));
+      const knownTweetIds = new Set(
+        meta.filter(m => !m.hidden)
+          .map(m => extractTweetStatusId(m.tweetUrl || ''))
+          .filter((id): id is string => !!id),
+      );
       const [bookmarkUrls, likeUrls] = await Promise.all([
         fetchBookmarks(100, 10),
         fetchLikes(100),
@@ -265,16 +270,15 @@ export function createServer(): express.Express {
       let added = 0;
       let skipped = 0;
       for (const url of allUrls) {
-        if (knownUrls.has(url)) continue;
         const parsed = parseTweetUrl(url);
-        if (!parsed) continue;
+        if (!parsed || knownTweetIds.has(parsed.tweetId)) continue;
         try {
           if (!isTweetChanged(parsed.tweetId, { id: parsed.tweetId, text: '' } as any)) continue;
-          const tweet = await fetchTweet(parsed);
-          const fileName = await saveTweet(tweet);
-          // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
+          const result = await archiveTweetForSync(parsed);
+          if (!result.started) continue;
+          // 异步翻译已由 saveTweetInternal 统一触发(仅可见文章；hidden 内嵌子文章不翻译)
           added++;
-          knownUrls.add(url);
+          knownTweetIds.add(parsed.tweetId);
         } catch (err) {
           console.error(`[sync-bookmarks] Failed to archive ${url}:`, err instanceof Error ? err.message : err);
         }
@@ -289,19 +293,23 @@ export function createServer(): express.Express {
   // Background: poll X bookmarks every 5 minutes
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let syncing = false;
+  const archiveFlights = new KeyedSingleFlight();
 
-  /** 竞速超时:某条推文的抓取/保存卡住(如大视频经代理慢速涓流)时跳过它,
-   *  不让单条坏推文永久卡死整个同步批次(syncing 永远 true → 之后全漏)。 */
-  async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, rej) => {
-      timer = setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+  /** Fetch + save is one per-status flight. Each stage gets a real abort signal;
+   * a later poll cannot restart this ID until the old task has actually settled. */
+  async function archiveTweetForSync(parsed: NonNullable<ReturnType<typeof parseTweetUrl>>) {
+    return archiveFlights.run(parsed.tweetId, async () => {
+      const tweet = await withTimeout(
+        signal => fetchTweet(parsed, { signal }),
+        60_000,
+        `fetch ${parsed.originalUrl}`,
+      );
+      return withTimeout(
+        signal => saveTweet(tweet, { signal }),
+        120_000,
+        `save ${parsed.originalUrl}`,
+      );
     });
-    try {
-      return await Promise.race([p, timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
   }
 
   async function syncLoop() {
@@ -311,7 +319,11 @@ export function createServer(): express.Express {
       const meta = loadMeta();
       const blockedUrls = loadBlockedUrls();
       // 隐藏子文章不算已完成顶层同步；之后点赞/收藏时要重新保存为可见文章。
-      const knownUrls = new Set(meta.filter(m => !m.hidden).map(m => m.tweetUrl || ''));
+      const knownTweetIds = new Set(
+        meta.filter(m => !m.hidden)
+          .map(m => extractTweetStatusId(m.tweetUrl || ''))
+          .filter((id): id is string => !!id),
+      );
       // Merge bookmarks + likes, dedup, skip blocked
       // fetchBookmarks 分页翻取全部书签(默认 100/页 × 5 页),避免只取前 20 导致排名靠后的书签永不同步
       const [bookmarkUrls, likeUrls] = await Promise.all([
@@ -320,16 +332,15 @@ export function createServer(): express.Express {
       ]);
       const allUrls = [...new Set([...bookmarkUrls, ...likeUrls])].filter(u => !blockedUrls.has(u));
       for (const url of allUrls) {
-        if (knownUrls.has(url)) continue;
         const parsed = parseTweetUrl(url);
-        if (!parsed) continue;
+        if (!parsed || knownTweetIds.has(parsed.tweetId)) continue;
         try {
           if (!isTweetChanged(parsed.tweetId, { id: parsed.tweetId, text: '' } as any)) continue;
-          const tweet = await withTimeout(fetchTweet(parsed), 60_000, `fetch ${url}`);
-          await withTimeout(saveTweet(tweet), 120_000, `save ${url}`);
-          // 异步翻译已由 saveTweetInternal 统一触发(含 hidden 子文章)
+          const result = await archiveTweetForSync(parsed);
+          if (!result.started) continue;
+          // 异步翻译已由 saveTweetInternal 统一触发(仅可见文章；hidden 内嵌子文章不翻译)
           console.log(`[sync] Auto-archived: ${url}`);
-          knownUrls.add(url);
+          knownTweetIds.add(parsed.tweetId);
         } catch (err) {
           // 单条失败/超时只跳过该条,不阻塞批次
           console.warn(`[sync] Skipped ${url}: ${err instanceof Error ? err.message : err}`);
