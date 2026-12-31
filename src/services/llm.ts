@@ -178,13 +178,25 @@ export function pickLlmModel(
   return LLM_MODEL;
 }
 
+function modelRequestParams(model: string, temperature?: number) {
+  const isKimi32Flash = model === 'k3.2-flash';
+  return {
+    // k3.2-flash rejects any other temperature and requires thinking enabled.
+    temperature: isKimi32Flash ? 1 : (temperature ?? 0.3),
+    // DeepSeek V4 otherwise defaults to thinking on; keep it off unless requested.
+    thinking: { type: isKimi32Flash || LLM_THINKING_ENABLED ? 'enabled' : 'disabled' },
+  };
+}
+
 function extractMessageText(choice: {
   message?: { content?: string | null; reasoning_content?: string | null };
-}): string {
+}, model: string): string {
   const msg = choice?.message;
   if (!msg) return '';
   const content = typeof msg.content === 'string' ? msg.content : '';
   if (content.trim()) return content;
+  // Kimi can exhaust max_tokens on reasoning alone; never archive that as content.
+  if (model === 'k3.2-flash') return '';
   // Some v4 responses put interim text only in reasoning_content
   const reasoning = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
   return reasoning;
@@ -204,10 +216,8 @@ export async function chat(
   const body: Record<string, unknown> = {
     model,
     messages,
-    temperature: options.temperature ?? 0.3,
     max_tokens: options.maxTokens ?? 4096,
-    // DeepSeek V4: thinking defaults to enabled; disable unless explicitly requested
-    thinking: { type: LLM_THINKING_ENABLED ? 'enabled' : 'disabled' },
+    ...modelRequestParams(model, options.temperature),
   };
 
   if (options.responseFormat === 'json_object') {
@@ -229,7 +239,7 @@ export async function chat(
         })
       );
       recordUsage(model, res.data?.usage, options.source);
-      const content = extractMessageText(res.data?.choices?.[0] || {});
+      const content = extractMessageText(res.data?.choices?.[0] || {}, model);
       if (content.length > 0) {
         return content;
       }
@@ -264,12 +274,10 @@ async function* chatStreamOnce(
   const body: Record<string, unknown> = {
     model,
     messages,
-    temperature: options.temperature ?? 0.3,
     max_tokens: options.maxTokens ?? 4096,
     stream: true,
     stream_options: { include_usage: true },
-    // Critical: default thinking=on with empty content for a long time → mid-stream aborts
-    thinking: { type: LLM_THINKING_ENABLED ? 'enabled' : 'disabled' },
+    ...modelRequestParams(model, options.temperature),
   };
 
   let res;
