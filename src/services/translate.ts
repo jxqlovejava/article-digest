@@ -11,6 +11,11 @@ const LONG_TEXT_CHARS = 1500;   // ≥ 此长度先跑分析 pass
 const BATCH_CHARS = 2500;       // 单次调用最大输入
 
 interface GlossaryTerm { source: string; target: string; keepOriginal?: boolean }
+export interface TranslationResult {
+  text: string;
+  translated: boolean;
+  status: 'translated' | 'unchanged' | 'failed';
+}
 
 const promptCache = new Map<string, string>();
 function loadPrompt(name: string): string {
@@ -103,12 +108,19 @@ export function looksLikeRefusal(s: string): boolean {
  *  【原文】…【初翻】…【评审意见】…回显)。critique 输出合法含这些词,只查 final。 */
 const SCAFFOLD_RE = /【(原文|初翻|评审意见|文章分析|待翻译正文)】/;
 
-export async function translateWithPasses(text: string, opts?: { noStripMarker?: boolean }): Promise<string> {
+async function translateWithPassesResult(text: string, opts?: { noStripMarker?: boolean }): Promise<TranslationResult> {
   // 输入无编号时,输出可能自发带上【1】标记——统一剥掉,防止泄漏进标题/正文
   // noStripMarker=true:跳过全部标记处理(编号输入,由调用方负责解析)
   const stripMarker = (s: string) => {
     if (opts?.noStripMarker) return s;
     return /【\d+】/.test(text) ? s : s.replace(/^【(?:\d+|终稿|译文|翻译)】\s*/, '');
+  };
+  const failure = (): TranslationResult => ({ text, translated: false, status: 'failed' });
+  const success = (output: string): TranslationResult => {
+    const result = stripMarker(output);
+    return result === text
+      ? { text: result, translated: false, status: 'unchanged' }
+      : { text: result, translated: true, status: 'translated' };
   };
   const glossary = glossaryHitsFor(text);
 
@@ -132,15 +144,15 @@ export async function translateWithPasses(text: string, opts?: { noStripMarker?:
     draft = await llm(draftPrompt, draftInput, 4096);
   } catch (err) {
     console.error('[translate] draft pass failed, keep original:', err instanceof Error ? err.message : err);
-    return text;
+    return failure();
   }
   if (looksLikeRefusal(draft)) {
     console.error('[translate] draft pass returned refusal/apology, keep original');
-    return text;
+    return failure();
   }
   if (SCAFFOLD_RE.test(draft)) {
     console.error('[translate] draft pass leaked prompt scaffolding, keep original');
-    return text;
+    return failure();
   }
 
   // 评审(只诊断)
@@ -149,26 +161,31 @@ export async function translateWithPasses(text: string, opts?: { noStripMarker?:
     critique = await llm(loadPrompt('critique.md'), `【原文】\n${text}\n\n【初翻】\n${draft}`, 2048);
   } catch (err) {
     console.error('[translate] critique pass failed, use draft:', err instanceof Error ? err.message : err);
-    return stripMarker(draft);
+    return success(draft);
   }
-  if (/^无问题/.test(critique.trim())) return stripMarker(draft);
+  if (/^无问题/.test(critique.trim())) return success(draft);
 
   // 精修
   try {
     const revised = await llm(loadPrompt('revise.md'), `【原文】\n${text}\n\n【初翻】\n${draft}\n\n【评审意见】\n${critique}`, 4096);
     if (looksLikeRefusal(revised)) {
       console.error('[translate] revise pass returned refusal/apology, use draft');
-      return stripMarker(draft);
+      return success(draft);
     }
     if (SCAFFOLD_RE.test(revised)) {
       console.error('[translate] revise pass leaked prompt scaffolding, use draft');
-      return stripMarker(draft);
+      return success(draft);
     }
-    return stripMarker(revised);
+    return success(revised);
   } catch (err) {
     console.error('[translate] revise pass failed, use draft:', err instanceof Error ? err.message : err);
-    return stripMarker(draft);
+    return success(draft);
   }
+}
+
+/** 批量脚本沿用纯文本接口；正文重试策略通过 translateMarkdown 获取明确状态。 */
+export async function translateWithPasses(text: string, opts?: { noStripMarker?: boolean }): Promise<string> {
+  return (await translateWithPassesResult(text, opts)).text;
 }
 
 /** 数学花体字符 -> ASCII:LLM 译文会自发回显 X 风格花体(𝗴𝗶𝘁𝗵𝘂𝗯 数学粗体
@@ -193,8 +210,9 @@ export function markdownInlineToHtml(escaped: string): string {
 }
 
 /** 入口:非中文才翻,分块多遍翻译后按原样拼回 */
-export async function translateMarkdown(text: string): Promise<{ text: string; translated: boolean }> {
-  if (!isLlmEnabled() || !isNonChinese(text)) return { text, translated: false };
+export async function translateMarkdown(text: string): Promise<TranslationResult> {
+  if (!isNonChinese(text)) return { text, translated: false, status: 'unchanged' };
+  if (!isLlmEnabled()) return { text, translated: false, status: 'failed' };
   // NFKC 归一化输入再翻:X 花式字体(𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 数学粗体/全角字母)直接喂给
   // LLM 时,输出常保留花体样式、短标题甚至会触发提示词结构回显(【原文】…泄漏)。
   // 归一化成普通字符后翻译可靠,译文也是普通字体。原文由 .orig.md 备份保留。
@@ -203,23 +221,28 @@ export async function translateMarkdown(text: string): Promise<{ text: string; t
   const out: string[] = [];
   let consecutiveFails = 0;
   let anyTranslated = false;
+  let anyFailed = false;
   for (let i = 0; i < batches.length; i++) {
     const original = batches[i];
-    const result = await translateWithPasses(original);
-    if (result === original) {
+    const result = await translateWithPassesResult(original);
+    if (result.status === 'failed') {
+      anyFailed = true;
       consecutiveFails++;
     } else {
       consecutiveFails = 0;
-      anyTranslated = true;
+      if (result.translated) anyTranslated = true;
     }
-    // LLM 连续失败(如 402 欠费)时提前退出,保留原文不阻塞归档
+    // 只有真正的 LLM 连续失败才提前退出；unchanged 是有效响应，不能计为失败。
     if (consecutiveFails >= 3) {
       console.error(`[translate] early exit after ${i + 1} batches — LLM unavailable (${consecutiveFails}x fail)`);
-      return { text, translated: false };
+      return { text, translated: false, status: 'failed' };
     }
-    out.push(result);
+    out.push(result.text);
     if (i < batches.length - 1) await new Promise(r => setTimeout(r, 300));
   }
-  // translated=true 仅当至少一批真正产出译文(全失败时不再误报,调用方据此跳过/重试)
-  return { text: out.join('\n\n'), translated: anyTranslated };
+  return {
+    text: out.join('\n\n'),
+    translated: anyTranslated,
+    status: anyFailed ? 'failed' : anyTranslated ? 'translated' : 'unchanged',
+  };
 }

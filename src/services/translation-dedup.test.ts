@@ -31,7 +31,7 @@ describe('translation attempt policy', () => {
     assert.equal(shouldAttemptTranslation(meta, translationSourceFingerprint('new body', 'title'), now), true);
   });
 
-  it('uses a short retry backoff for transient failure instead of a 24h no-change cooldown', () => {
+  it('uses a short retry backoff for a first transient failure instead of a 24h no-change cooldown', () => {
     const now = 1_800_000_000;
     const fingerprint = translationSourceFingerprint('body', 'title');
     const meta = {
@@ -41,6 +41,35 @@ describe('translation attempt policy', () => {
     };
     assert.equal(shouldAttemptTranslation(meta, fingerprint, now + 60), false);
     assert.equal(shouldAttemptTranslation(meta, fingerprint, now + 6 * 60), true);
+  });
+
+  it('backs repeated failures off exponentially and caps them at 24h', () => {
+    const now = 1_800_000_000;
+    const fingerprint = translationSourceFingerprint('body', 'title');
+    const meta = (translationFailureCount: number) => ({
+      translationSourceFingerprint: fingerprint,
+      translationAttemptedAt: now,
+      translationLastStatus: 'failed' as const,
+      translationFailureCount,
+    });
+    assert.equal(shouldAttemptTranslation(meta(2), fingerprint, now + 29 * 60), false);
+    assert.equal(shouldAttemptTranslation(meta(2), fingerprint, now + 31 * 60), true);
+    assert.equal(shouldAttemptTranslation(meta(3), fingerprint, now + 119 * 60), false);
+    assert.equal(shouldAttemptTranslation(meta(3), fingerprint, now + 121 * 60), true);
+    assert.equal(shouldAttemptTranslation(meta(4), fingerprint, now + 23 * 3600), false);
+    assert.equal(shouldAttemptTranslation(meta(4), fingerprint, now + 25 * 3600), true);
+    assert.equal(shouldAttemptTranslation(meta(20), fingerprint, now + 23 * 3600), false);
+  });
+
+  it('retries changed source immediately even when previous attempts failed repeatedly', () => {
+    const now = 1_800_000_000;
+    const fingerprint = translationSourceFingerprint('body', 'title');
+    assert.equal(shouldAttemptTranslation({
+      translationSourceFingerprint: fingerprint,
+      translationAttemptedAt: now,
+      translationLastStatus: 'failed',
+      translationFailureCount: 20,
+    }, translationSourceFingerprint('new body', 'title'), now + 1), true);
   });
 });
 
@@ -77,8 +106,8 @@ translate.translateMarkdown = async text => {
   translatorCalls++;
   if (translationGate) await translationGate;
   return text.startsWith('【0】')
-    ? { text, translated: true }
-    : { text, translated: false };
+    ? { text, translated: true, status: 'translated' as const }
+    : { text, translated: false, status: 'unchanged' as const };
 };
 
 function makeEnglishTweet(): FetchedTweet {
@@ -148,8 +177,8 @@ describe('renderer translation deduplication', () => {
     translate.translateMarkdown = async text => {
       translatorCalls++;
       return text.startsWith('【0】')
-        ? { text, translated: true }
-        : { text: '中文标题', translated: true };
+        ? { text, translated: true, status: 'translated' as const }
+        : { text: '中文标题', translated: true, status: 'translated' as const };
     };
     try {
       translatorCalls = 0;
@@ -160,6 +189,85 @@ describe('renderer translation deduplication', () => {
 
       await renderer.translateArticleContent(fileName);
       assert.equal(translatorCalls, callsAfterFirst, 'translated title must not change the source fingerprint');
+    } finally {
+      translate.translateMarkdown = defaultTranslator;
+    }
+  });
+
+  async function createManualEnglishArticle(id: string): Promise<string> {
+    const fileName = `author_${id}.html`;
+    await renderer.saveTweet({
+      ...makeEnglishTweet(),
+      id,
+      url: `https://x.com/author/status/${id}`,
+      text: '这是一篇完整的中文正文，保存时不会触发自动翻译。内容足够长，用于构造补偿扫描测试数据。',
+      title: '中文标题',
+      sourceType: 'twitter',
+    });
+    const articlePath = path.join(renderer.getArticlesDir(), fileName);
+    const html = fs.readFileSync(articlePath, 'utf-8')
+      .replace(/<h1 class="article-title">[\s\S]*?<\/h1>/, '<h1 class="article-title">English article title</h1>')
+      .replace(
+        /(<div class="article-content">)[\s\S]*?(<\/div>\s*<div class="article-footer")/,
+        '$1<p>This is a sufficiently long English article body for retry policy testing.</p>$2',
+      );
+    fs.writeFileSync(articlePath, html, 'utf-8');
+    return fileName;
+  }
+
+  it('persists failure counts and resets them after a successful unchanged attempt', async () => {
+    const fileName = await createManualEnglishArticle('5501');
+    const defaultTranslator = translate.translateMarkdown;
+    try {
+      translate.translateMarkdown = async () => {
+        translatorCalls++;
+        throw new Error('network unavailable');
+      };
+      translatorCalls = 0;
+      await renderer.translateArticleContent(fileName);
+
+      let entry = renderer.loadMeta().find(m => m.fileName === fileName);
+      assert.equal(entry?.translationLastStatus, 'failed');
+      assert.equal(entry?.translationFailureCount, 1);
+      assert.equal(translatorCalls, 2, 'one body attempt and one title attempt, without another immediate body retry');
+
+      const articlePath = path.join(renderer.getArticlesDir(), fileName);
+      const html = fs.readFileSync(articlePath, 'utf-8');
+      fs.writeFileSync(articlePath, html.replace('retry policy testing', 'changed retry policy testing'), 'utf-8');
+      translate.translateMarkdown = async text => {
+        translatorCalls++;
+        return { text, translated: false, status: 'unchanged' };
+      };
+      await renderer.translateArticleContent(fileName);
+
+      entry = renderer.loadMeta().find(m => m.fileName === fileName);
+      assert.equal(entry?.translationLastStatus, 'no-change');
+      assert.equal(entry?.translationFailureCount, 0);
+      assert.equal(translatorCalls, 4, 'unchanged body is not retried immediately');
+    } finally {
+      translate.translateMarkdown = defaultTranslator;
+    }
+  });
+
+  it('limits each scan to four real attempts without starving later candidates', async () => {
+    const fileNames: string[] = [];
+    for (let id = 5510; id <= 5515; id++) fileNames.push(await createManualEnglishArticle(String(id)));
+    const defaultTranslator = translate.translateMarkdown;
+    translate.translateMarkdown = async text => {
+      translatorCalls++;
+      return { text, translated: false, status: 'unchanged' };
+    };
+    try {
+      translatorCalls = 0;
+      const first = await renderer.scanUntranslatedArticles();
+      assert.equal(first.scanned, 4);
+      assert.equal(translatorCalls, 8, 'four articles need one unchanged body and title call each');
+      assert.equal(renderer.loadMeta().filter(m => fileNames.includes(m.fileName) && m.translationAttemptedAt).length, 4);
+
+      const second = await renderer.scanUntranslatedArticles();
+      assert.equal(second.scanned, 2, 'cooling-down articles do not consume the next scan attempt budget');
+      assert.equal(translatorCalls, 12);
+      assert.equal(renderer.loadMeta().filter(m => fileNames.includes(m.fileName) && m.translationAttemptedAt).length, 6);
     } finally {
       translate.translateMarkdown = defaultTranslator;
     }
