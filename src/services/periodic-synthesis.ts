@@ -155,7 +155,7 @@ Rules:
   ];
 
   try {
-    return await chatWithJson<SynthesisContent>(messages, { temperature: 0.3 });
+    return await chatWithJson<SynthesisContent>(messages, { temperature: 0.3, source: 'periodic-synthesis' });
   } catch (err) {
     console.error('[periodic-synthesis] LLM synthesis error:', err instanceof Error ? err.message : err);
     return {

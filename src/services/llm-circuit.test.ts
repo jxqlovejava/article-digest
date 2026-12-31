@@ -25,11 +25,11 @@ describe('LLM insufficient-balance circuit breaker', () => {
       throw error;
     }) as typeof axios.post;
 
-    await assert.rejects(llm.chat([{ role: 'user', content: 'test' }]));
+    await assert.rejects(llm.chat([{ role: 'user', content: 'test' }], { source: 'circuit-test' }));
     assert.equal(httpCalls, 1, '402 is not transient and must not be retried');
     assert.equal(llm.isLlmEnabled(), false, 'billing cooldown disables background LLM scans');
 
-    await assert.rejects(llm.chat([{ role: 'user', content: 'must not reach HTTP' }]));
+    await assert.rejects(llm.chat([{ role: 'user', content: 'must not reach HTTP' }], { source: 'circuit-test' }));
     assert.equal(httpCalls, 1, 'cooldown short-circuits without another HTTP request');
   });
 });

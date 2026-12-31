@@ -127,7 +127,7 @@ async function rewriteQueryForRetrieval(question: string, history: ChatMessage[]
     const rewritten = await chat([
       { role: 'system', content: '把用户的追问改写成可独立检索的完整问题。只输出改写后的问题本身,不要解释,不要引号,保持原语言。不要照搬历史回答中出现的文章标题、作者名、品牌名等专有名词——这些词会把检索锁死到单篇文章,用通用主题词概括指代对象。' },
       { role: 'user', content: `对话历史:\n${histText}\n\n最新问题: ${question}\n\n改写为独立问题:` },
-    ], { temperature: 0, maxTokens: 120 });
+    ], { temperature: 0, maxTokens: 120, source: 'query-rewrite' });
     const q = (rewritten || '').trim().replace(/^["「『]|["」』]$/g, '');
     if (q.length >= 4) {
       console.error('[synthesize] query rewritten:', question.slice(0, 30), '→', q.slice(0, 60));
@@ -230,6 +230,7 @@ export async function answerQuestion(
     temperature: 0.4,
     maxTokens: QA_MAX_TOKENS,
     preferPro: true, // RAG QA: prefer Pro for longer reliable context
+    source: 'qa',
   });
 
   // 5. Build source list
@@ -345,6 +346,7 @@ export async function* answerQuestionStream(
       temperature: 0.4,
       maxTokens: QA_MAX_TOKENS,
       preferPro: false,
+      source: 'qa-stream',
     })) {
       yield { type: 'delta', delta };
     }
@@ -541,7 +543,7 @@ export async function generateSuggestedQuestions(
       const { chatWithJson } = await import('./llm');
       const result = await chatWithJson<{
         questions: { question: string; referenceArticle?: string }[];
-      }>(messages, { temperature: 0.9 });
+      }>(messages, { temperature: 0.9, source: 'qa-suggested' });
       const rawItems = (result.questions || []).filter(
         item => item && typeof item.question === 'string' && item.question.trim()
       );
@@ -576,7 +578,7 @@ export async function generateSuggestedQuestions(
   // Per-article path: common LLM call, wrap each question with contextArticle
   try {
     const { chatWithJson } = await import('./llm');
-    const result = await chatWithJson<{ questions: string[] }>(messages, { temperature: 0.9 });
+    const result = await chatWithJson<{ questions: string[] }>(messages, { temperature: 0.9, source: 'qa-question' });
     const qs = (result.questions || [])
       .map(q => (typeof q === 'string' ? q.trim() : ''))
       .filter(Boolean);

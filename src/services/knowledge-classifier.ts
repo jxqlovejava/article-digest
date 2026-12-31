@@ -125,7 +125,7 @@ async function classifyArticle(articleText: string): Promise<KnowledgeType> {
         role: 'user',
         content: `请分类以下文章：\n\n${textSample}`,
       },
-    ], { temperature: 0.1 });
+    ], { temperature: 0.1, source: 'knowledge-classify' });
 
     const validTypes: KnowledgeType[] = ['memory', 'concept', 'procedure', 'design'];
     if (validTypes.includes(result.knowledgeType)) {
@@ -169,7 +169,7 @@ async function extractKeyPoints(articleText: string, knowledgeType: KnowledgeTyp
         role: 'user',
         content: `请提取以下文章的关键要点：\n\n${articleText.substring(0, 4000)}`,
       },
-    ], { temperature: 0.3 });
+    ], { temperature: 0.3, source: 'knowledge-keypoints' });
 
     return (result.keyPoints || []).slice(0, 5);
   } catch (err) {
@@ -224,7 +224,7 @@ async function generateSelfTestQuestions(
         role: 'user',
         content: `请基于以下文章生成自测题：\n\n${articleText.substring(0, 4000)}`,
       },
-    ], { temperature: 0.3 });
+    ], { temperature: 0.3, source: 'knowledge-self-test' });
 
     return (result.questions || []).slice(0, 3).map(q => ({
       id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -273,7 +273,7 @@ async function extractTopics(articleText: string): Promise<string[]> {
         role: 'user',
         content: `请提取以下文章的主题标签：\n\n${articleText.substring(0, 4000)}`,
       },
-    ], { temperature: 0.3 });
+    ], { temperature: 0.3, source: 'knowledge-topics' });
 
     return (result.topics || []).slice(0, 8);
   } catch (err) {

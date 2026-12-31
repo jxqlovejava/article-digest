@@ -72,13 +72,16 @@ export function calculateEstimatedCostUsd(
 export interface WriteLlmUsageOptions {
   filePath?: string;
   model: string;
-  source?: string;
+  source: string;
   usage: LlmTokenUsage;
   now?: Date;
   env?: NodeJS.ProcessEnv;
 }
 
 export async function writeLlmUsage(options: WriteLlmUsageOptions): Promise<void> {
+  if (!options || typeof options.source !== 'string' || !options.source.trim()) {
+    throw new Error('LLM usage source is required');
+  }
   const now = options.now || new Date();
   const env = options.env || process.env;
   const promptTokens = tokenCount(options.usage.prompt_tokens);
@@ -89,7 +92,7 @@ export async function writeLlmUsage(options: WriteLlmUsageOptions): Promise<void
   const record = {
     timestamp: now.toISOString(),
     model: options.model,
-    source: options.source || 'unknown',
+    source: options.source,
     promptTokens,
     cacheHitTokens,
     cacheMissTokens,

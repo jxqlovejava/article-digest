@@ -34,7 +34,7 @@ describe('Kimi k3.2-flash request compatibility', () => {
 
     const result = await llm.chat(
       [{ role: 'user', content: 'Reply exactly: OK' }],
-      { model: 'k3.2-flash', temperature: 0.3 }
+      { model: 'k3.2-flash', temperature: 0.3, source: 'kimi-test' }
     );
 
     assert.equal(result, 'OK');
@@ -63,7 +63,7 @@ describe('Kimi k3.2-flash request compatibility', () => {
 
     const result = await llm.chat(
       [{ role: 'user', content: 'Reply exactly: OK' }],
-      { model: 'deepseek-v4-flash' }
+      { model: 'deepseek-v4-flash', source: 'kimi-test' }
     );
 
     assert.equal(result, 'OK');
@@ -88,7 +88,7 @@ describe('Kimi k3.2-flash request compatibility', () => {
 
     const result = await llm.chat(
       [{ role: 'user', content: 'Write a detailed explanation.' }],
-      { model: 'deepseek-v4-flash', maxTokens: 16 }
+      { model: 'deepseek-v4-flash', maxTokens: 16, source: 'kimi-test' }
     );
 
     assert.equal(result, 'unfinished reasoning');
@@ -112,7 +112,7 @@ describe('Kimi k3.2-flash request compatibility', () => {
     await assert.rejects(
       llm.chat(
         [{ role: 'user', content: 'Write a detailed explanation.' }],
-        { model: 'k3.2-flash', maxTokens: 16 }
+        { model: 'k3.2-flash', maxTokens: 16, source: 'kimi-test' }
       ),
       /Empty response from LLM/
     );
@@ -133,7 +133,7 @@ describe('Kimi k3.2-flash request compatibility', () => {
     let result = '';
     for await (const piece of llm.chatStream(
       [{ role: 'user', content: 'Reply exactly: OK' }],
-      { model: 'k3.2-flash', temperature: 0.3 }
+      { model: 'k3.2-flash', temperature: 0.3, source: 'kimi-test' }
     )) {
       result += piece;
     }

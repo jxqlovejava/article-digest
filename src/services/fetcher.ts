@@ -1460,7 +1460,7 @@ async function judgeBodyIncomplete(body: string): Promise<boolean> {
   const prompt = loadCommentPrompt('detect-incomplete.md');
   const res = await chatWithJson<{ incomplete: boolean; reason?: string }>(
     [{ role: 'system', content: prompt.replace('<BODY>', body) }],
-    { temperature: 0.1, maxTokens: 300 }
+    { temperature: 0.1, maxTokens: 300, source: 'comment-detect' }
   );
   return !!res?.incomplete;
 }
@@ -1647,7 +1647,7 @@ async function filterArticleReplies(replies: AuthorReply[]): Promise<AuthorReply
     const labeled = replies.map((r, i) => `[${i + 1}] ${r.text}`).join('\n\n');
     const res = await chatWithJson<{ keep?: number[]; drop?: number[] }>(
       [{ role: 'system', content: prompt.replace('<REPLIES>', labeled) }],
-      { temperature: 0.1, maxTokens: 500 }
+      { temperature: 0.1, maxTokens: 500, source: 'comment-filter' }
     );
     // LLM 可能返回数字(1)或标签字符串("[1]")——统一解析为 0-based 索引
     const toIndex = (v: unknown): number | null => {

@@ -215,7 +215,7 @@ Identify which candidate articles relate to the source article and classify the 
   ];
 
   try {
-    const result = await chatWithJson<DiscoveryResult>(messages, { temperature: 0.1 });
+    const result = await chatWithJson<DiscoveryResult>(messages, { temperature: 0.1, source: 'synthesis' });
 
     return (result.links || []).map(link => ({
       sourceFileName,

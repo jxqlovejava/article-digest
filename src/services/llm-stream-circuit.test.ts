@@ -25,7 +25,7 @@ describe('streaming LLM insufficient-balance circuit breaker', () => {
     }) as typeof axios.post;
 
     await assert.rejects(async () => {
-      for await (const _piece of llm.chatStream([{ role: 'user', content: 'stream' }])) {
+      for await (const _piece of llm.chatStream([{ role: 'user', content: 'stream' }], { source: 'stream-circuit-test' })) {
         // The error must abort consumption.
       }
     });

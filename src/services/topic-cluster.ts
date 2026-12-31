@@ -263,7 +263,7 @@ Rules:
     ];
 
     try {
-      const result = await chatWithJson<ClusterResult>(messages, { temperature: 0.2 });
+      const result = await chatWithJson<ClusterResult>(messages, { temperature: 0.2, source: 'topic-cluster' });
       for (const c of result.clusters || []) {
         const articleFileNames: string[] = [];
         for (const s of c.summaries || []) {

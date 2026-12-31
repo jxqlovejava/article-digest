@@ -163,7 +163,7 @@ export async function generateQuizForArticle(fileName: string): Promise<Generate
         { role: 'user', content: userPrompt },
       ];
 
-      const response = await chatWithJson<LlmQuizResponse>(messages);
+      const response = await chatWithJson<LlmQuizResponse>(messages, { source: 'quiz' });
 
       questions = (response.questions || []).map((q: LlmQuizResponse['questions'][number]) => ({
         id: makeQuestionId(fileName, q.question),
@@ -225,7 +225,7 @@ export async function regenerateQuestions(
     ];
 
     try {
-      const response = await chatWithJson<LlmQuizResponse>(messages);
+      const response = await chatWithJson<LlmQuizResponse>(messages, { source: 'quiz' });
       const fresh = response.questions || [];
 
       // Filter out any that accidentally match previous questions

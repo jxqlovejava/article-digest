@@ -48,8 +48,8 @@ export interface ChatOptions {
   model?: string;
   /** Prefer pro for this call (QA with RAG) */
   preferPro?: boolean;
-  /** Logical caller recorded in data/llm-usage.jsonl. */
-  source?: string;
+  /** Logical caller recorded in data/llm-usage.jsonl (required, non-empty). */
+  source: string;
 }
 
 let enabled = !!LLM_API_KEY;
@@ -116,9 +116,15 @@ function getErrorMessage(err: unknown): string {
   return String(err);
 }
 
-function recordUsage(model: string, usage: LlmTokenUsage | undefined, source?: string): void {
+function assertSource(options: ChatOptions | undefined): asserts options is ChatOptions {
+  if (!options || typeof options.source !== 'string' || !options.source.trim()) {
+    throw new Error('LLM source is required for usage tracking');
+  }
+}
+
+function recordUsage(model: string, usage: LlmTokenUsage | undefined, source: string): void {
   if (!usage || typeof usage !== 'object') return;
-  void writeLlmUsage({ model, usage, source: source || 'unknown' }).catch(err => {
+  void writeLlmUsage({ model, usage, source }).catch(err => {
     console.warn('[llm] usage log failed:', err instanceof Error ? err.message : err);
   });
 }
@@ -168,7 +174,7 @@ function estimateMessagesChars(messages: ChatMessage[]): number {
 /** Pick model: Pro for long RAG context, Flash otherwise. */
 export function pickLlmModel(
   messages: ChatMessage[],
-  options: ChatOptions = {}
+  options: { model?: string; preferPro?: boolean } = {}
 ): string {
   if (options.model) return options.model;
   const chars = estimateMessagesChars(messages);
@@ -204,8 +210,9 @@ function extractMessageText(choice: {
 
 export async function chat(
   messages: ChatMessage[],
-  options: ChatOptions = {}
+  options: ChatOptions
 ): Promise<string> {
+  assertSource(options);
   if (!LLM_API_KEY) {
     throw new Error('LLM_API_KEY not configured');
   }
@@ -385,8 +392,9 @@ async function* chatStreamOnce(
 
 export async function* chatStream(
   messages: ChatMessage[],
-  options: ChatOptions = {}
+  options: ChatOptions
 ): AsyncIterable<string> {
+  assertSource(options);
   if (!LLM_API_KEY) {
     throw new Error('LLM_API_KEY not configured');
   }
@@ -546,8 +554,9 @@ export async function* chatStream(
 
 export async function chatWithJson<T>(
   messages: ChatMessage[],
-  options: ChatOptions = {}
+  options: ChatOptions
 ): Promise<T> {
+  assertSource(options);
   const text = await chat(messages, { ...options, responseFormat: 'json_object' });
   // Strip markdown code fences if present
   const jsonText = text.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '');

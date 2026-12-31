@@ -155,7 +155,7 @@ Rules:
     },
   ];
 
-  const result = await chatWithJson<ExtractionResult>(messages, { temperature: 0.2 });
+  const result = await chatWithJson<ExtractionResult>(messages, { temperature: 0.2, source: 'opinions' });
 
   // Remove existing opinions for this article
   deleteByArticleStmt.run(articleFilename);
@@ -251,7 +251,7 @@ Only include links where you're reasonably confident. Do NOT link every pair - o
     try {
       const result = await chatWithJson<{ links: Array<{ source: string; target: string; relation: string; strength: number }> }>(
         messages,
-        { temperature: 0.1 }
+        { temperature: 0.1, source: 'opinion-links' }
       );
 
       for (const link of result.links || []) {

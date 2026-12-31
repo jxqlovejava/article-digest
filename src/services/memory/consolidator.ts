@@ -78,7 +78,7 @@ async function consolidateL2(surface: Surface): Promise<ConsolidateResult> {
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
-        { temperature: 0.3 }
+        { temperature: 0.3, source: 'memory-consolidate' }
       );
 
       const now = Date.now();
