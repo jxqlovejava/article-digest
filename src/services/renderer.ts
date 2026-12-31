@@ -1497,6 +1497,12 @@ interface ArticleMeta extends TranslationAttemptMeta {
   summary?: string;
   /** 主题聚合指派(冗余存名字,文章页 chips/列表直接用);由 topics.ts 异步生成 */
   topics?: ArticleTopicRef[];
+  summaryAttemptedAt?: number;
+  summaryFailureCount?: number;
+  summaryLastStatus?: 'success' | 'failed';
+  topicAttemptedAt?: number;
+  topicFailureCount?: number;
+  topicLastStatus?: 'success' | 'failed';
   /** 外文标题翻译尝试时间戳(秒)。译文无中文/失败时记录,补偿扫描 24h 内不重复尝试 */
   titleTranslateAttemptedAt?: number;
   likes?: number;
@@ -3583,6 +3589,12 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     translationAttemptedAt: existing?.translationAttemptedAt,
     translationLastStatus: existing?.translationLastStatus,
     translationFailureCount: existing?.translationFailureCount,
+    summaryAttemptedAt: existing?.summaryAttemptedAt,
+    summaryFailureCount: existing?.summaryFailureCount,
+    summaryLastStatus: existing?.summaryLastStatus,
+    topicAttemptedAt: existing?.topicAttemptedAt,
+    topicFailureCount: existing?.topicFailureCount,
+    topicLastStatus: existing?.topicLastStatus,
   };
   if (existingIndex >= 0) { meta[existingIndex] = metaEntry; }
   else { meta.push(metaEntry); }
@@ -3813,6 +3825,10 @@ type TextSeg = Extract<Seg, { tag: false }>;
   if (textItems.length > 0) {
     // 编号分批翻译(每次 ≤2500 字符)
     for (let off = 0; off < textItems.length; ) {
+      if (!isLlmEnabled()) {
+        translationFailed = true;
+        break;
+      }
       const batch: typeof textItems = [];
       let batchLen = 0;
       while (off < textItems.length && batchLen + textItems[off].text.length <= 2500) {
@@ -3871,7 +3887,7 @@ type TextSeg = Extract<Seg, { tag: false }>;
   // ---- 4. 更新标题(单独翻译原标题,不用正文第一行) ----
   let newTitle = '';
   let titleAttemptFailed = false;
-  if (origTitle && isNonChinese(stripTags(origTitle))) {
+  if (origTitle && isNonChinese(stripTags(origTitle)) && isLlmEnabled()) {
     try {
       const titleTrans = await translateMarkdown(stripTags(origTitle));
       if (titleTrans.status === 'failed') translationFailed = true;

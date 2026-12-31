@@ -20,6 +20,25 @@ export function translationSourceFingerprint(body: string, title: string): strin
   return createHash('sha256').update(body.length + ':' + body + title.length + ':' + title).digest('hex');
 }
 
+export const TRANSLATION_MAX_FAILURES = 5;
+
+export function failureBackoffSeconds(failureCount: number): number {
+  return TRANSLATION_FAILURE_BACKOFF_SECONDS[
+    Math.min(Math.max(1, failureCount || 1), TRANSLATION_FAILURE_BACKOFF_SECONDS.length) - 1
+  ];
+}
+
+/** 失败退避判断：连续失败达到 TRANSLATION_MAX_FAILURES 次后永久停试（源内容变化/force 由调用方绕过）。 */
+export function shouldRetryFailedAttempt(
+  attemptedAt: number | undefined,
+  failureCount: number | undefined,
+  nowSeconds: number,
+): boolean {
+  if ((failureCount || 0) >= TRANSLATION_MAX_FAILURES) return false;
+  if (!attemptedAt) return true;
+  return nowSeconds - attemptedAt >= failureBackoffSeconds(failureCount || 1);
+}
+
 export function shouldAttemptTranslation(
   meta: TranslationAttemptMeta | undefined,
   fingerprint: string,
@@ -27,10 +46,8 @@ export function shouldAttemptTranslation(
 ): boolean {
   if (!meta?.translationSourceFingerprint || !meta.translationAttemptedAt) return true;
   if (meta.translationSourceFingerprint !== fingerprint) return true;
-  const cooldown = meta.translationLastStatus === 'failed'
-    ? TRANSLATION_FAILURE_BACKOFF_SECONDS[
-      Math.min(Math.max(1, meta.translationFailureCount || 1), TRANSLATION_FAILURE_BACKOFF_SECONDS.length) - 1
-    ]
-    : TRANSLATION_NO_CHANGE_COOLDOWN_SECONDS;
-  return nowSeconds - meta.translationAttemptedAt >= cooldown;
+  if (meta.translationLastStatus === 'failed') {
+    return shouldRetryFailedAttempt(meta.translationAttemptedAt, meta.translationFailureCount, nowSeconds);
+  }
+  return nowSeconds - meta.translationAttemptedAt >= TRANSLATION_NO_CHANGE_COOLDOWN_SECONDS;
 }

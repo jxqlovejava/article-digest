@@ -71,6 +71,25 @@ describe('translation attempt policy', () => {
       translationFailureCount: 20,
     }, translationSourceFingerprint('new body', 'title'), now + 1), true);
   });
+
+  it('permanently stops retrying unchanged source after five consecutive failures', () => {
+    const now = 1_800_000_000;
+    const fingerprint = translationSourceFingerprint('body', 'title');
+    const failedMeta = (count: number) => ({
+      translationSourceFingerprint: fingerprint,
+      translationAttemptedAt: now,
+      translationLastStatus: 'failed' as const,
+      translationFailureCount: count,
+    });
+    assert.equal(shouldAttemptTranslation(failedMeta(4), fingerprint, now + 25 * 3600), true);
+    assert.equal(shouldAttemptTranslation(failedMeta(5), fingerprint, now + 25 * 3600), false);
+    assert.equal(shouldAttemptTranslation(failedMeta(5), fingerprint, now + 40 * 86400), false);
+    assert.equal(
+      shouldAttemptTranslation(failedMeta(5), translationSourceFingerprint('new body', 'title'), now + 1),
+      true,
+      'source change still bypasses the permanent failure cap',
+    );
+  });
 });
 
 const originalCwd = process.cwd();

@@ -154,6 +154,12 @@ async function translateWithPassesResult(text: string, opts?: { noStripMarker?: 
     console.error('[translate] draft pass leaked prompt scaffolding, keep original');
     return failure();
   }
+  // 初翻短路：空白输出视为失败，与原文一致直接判 unchanged，不再跑评审/精修白烧 token
+  if (!draft.trim()) {
+    console.error('[translate] draft pass returned empty output, keep original');
+    return failure();
+  }
+  if (stripMarker(draft) === text) return success(draft);
 
   // 评审(只诊断)
   let critique: string;
@@ -223,6 +229,10 @@ export async function translateMarkdown(text: string): Promise<TranslationResult
   let anyTranslated = false;
   let anyFailed = false;
   for (let i = 0; i < batches.length; i++) {
+    if (!isLlmEnabled()) {
+      console.error('[translate] LLM disabled mid-run, stop remaining batches');
+      return { text, translated: false, status: 'failed' };
+    }
     const original = batches[i];
     const result = await translateWithPassesResult(original);
     if (result.status === 'failed') {

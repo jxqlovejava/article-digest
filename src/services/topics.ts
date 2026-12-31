@@ -15,6 +15,10 @@ import fs from 'fs';
 import path from 'path';
 import { loadMeta, saveMeta, getArticlesDir } from './renderer';
 import { chatWithJson, isLlmEnabled } from './llm';
+import { shouldRetryFailedAttempt } from '../utils/translation-policy';
+
+let topicLlmAttempts = 0;
+const topicFlights = new Map<string, Promise<ArticleTopicRef[] | null>>();
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOPICS_FILE = path.join(DATA_DIR, 'topics.json');
@@ -282,7 +286,20 @@ function loadAssignPrompt(): string {
  * 为单篇文章指派主题。前置条件：摘要已生成（无摘要返回 null，交给补偿扫描）。
  * 已有主题且非 force → 直接返回现有指派（幂等）。
  */
-export async function assignArticleTopics(
+export function assignArticleTopics(
+  fileName: string,
+  opts?: { force?: boolean },
+): Promise<ArticleTopicRef[] | null> {
+  const existing = topicFlights.get(fileName);
+  if (existing) return existing;
+  const promise = assignArticleTopicsInner(fileName, opts).finally(() => {
+    if (topicFlights.get(fileName) === promise) topicFlights.delete(fileName);
+  });
+  topicFlights.set(fileName, promise);
+  return promise;
+}
+
+async function assignArticleTopicsInner(
   fileName: string,
   opts?: { force?: boolean },
 ): Promise<ArticleTopicRef[] | null> {
@@ -294,10 +311,27 @@ export async function assignArticleTopics(
   if (entry.topics && entry.topics.length > 0 && !opts?.force) return entry.topics;
   if (!entry.summary) return null;
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!opts?.force && entry.topicLastStatus === 'failed'
+    && !shouldRetryFailedAttempt(entry.topicAttemptedAt, entry.topicFailureCount, nowSec)) {
+    return null;
+  }
+
   const metaFiles = new Set(meta.map(m => m.fileName));
   const pruned = pruneRegistry(loadRegistry(), metaFiles);
   const registry = pruned.registry;
 
+  // 请求前预写失败计数：抛错/返回空指派/进程重启都会退避，连续 5 次永久停试（force 可绕过）
+  const preMeta = loadMeta();
+  const preTarget = preMeta.find(m => m.fileName === fileName);
+  if (!preTarget) return null;
+  const prevFailures = preTarget.topicLastStatus === 'failed' ? (preTarget.topicFailureCount || 0) : 0;
+  preTarget.topicAttemptedAt = nowSec;
+  preTarget.topicLastStatus = 'failed';
+  preTarget.topicFailureCount = prevFailures + 1;
+  saveMeta(preMeta);
+
+  topicLlmAttempts++;
   let raw: unknown;
   try {
     raw = await chatWithJson<AssignOutput>(
@@ -305,7 +339,7 @@ export async function assignArticleTopics(
         { role: 'system', content: loadAssignPrompt() },
         { role: 'user', content: buildAssignPayload(entry.title, entry.summary, registry) },
       ],
-      { temperature: 0.2 },
+      { temperature: 0.2, source: 'topics' },
     );
   } catch (err) {
     console.error(`[topics] LLM assign failed for ${fileName}:`, err instanceof Error ? err.message : err);
@@ -326,6 +360,9 @@ export async function assignArticleTopics(
   const target = fresh.find(m => m.fileName === fileName);
   if (!target) return null;
   target.topics = applied.refs;
+  target.topicAttemptedAt = Math.floor(Date.now() / 1000);
+  target.topicLastStatus = 'success';
+  target.topicFailureCount = 0;
   saveMeta(fresh);
 
   patchArticleChips(fileName, applied.refs);
@@ -333,18 +370,21 @@ export async function assignArticleTopics(
   return applied.refs;
 }
 
-/** 补偿扫描：扫有摘要但没主题的文章，每轮限 limit 篇防 LLM 突发（镜像 scanMissingSummaries） */
+/** 补偿扫描：扫有摘要但没主题的文章；scanned 只计真实 LLM 尝试，冷却/停试候选不占额度 */
 export async function scanUnassignedTopics(limit = 4): Promise<{ scanned: number; assigned: number }> {
-  if (!isLlmEnabled()) return { scanned: 0, assigned: 0 };
+  if (!isLlmEnabled() || limit <= 0) return { scanned: 0, assigned: 0 };
   const candidates = loadMeta().filter(m => !m.hidden && m.summary && !(m.topics && m.topics.length));
-  if (candidates.length === 0) return { scanned: 0, assigned: 0 };
 
+  let scanned = 0;
   let assigned = 0;
-  for (const m of candidates.slice(0, limit)) {
+  for (const m of candidates) {
+    if (scanned >= limit || !isLlmEnabled()) break;
+    const before = topicLlmAttempts;
     const refs = await assignArticleTopics(m.fileName).catch(() => null);
+    scanned += topicLlmAttempts - before;
     if (refs && refs.length > 0) assigned++;
   }
-  return { scanned: candidates.length, assigned };
+  return { scanned, assigned };
 }
 
 // ── 浏览树（API/页面用） ────────────────────────────────────────────────

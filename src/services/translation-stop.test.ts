@@ -1,0 +1,197 @@
+import { after, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import type { FetchedTweet } from './fetcher';
+
+const originalCwd = process.cwd();
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'translation-stop-test-'));
+fs.mkdirSync(path.join(tmpDir, 'data'), { recursive: true });
+fs.cpSync(path.join(originalCwd, 'prompts'), path.join(tmpDir, 'prompts'), { recursive: true });
+process.chdir(tmpDir);
+process.env.SEARCH_DB_PATH = path.join(tmpDir, 'search.db');
+process.env.USE_PROXY = '0';
+process.env.LLM_API_KEY = 'test-key-never-used';
+
+const search = require('./search');
+search.generateEmbedding = async () => {};
+const opinions = require('./opinions');
+opinions.extractOpinions = async () => [];
+const summary = require('./summary');
+summary.generateArticleSummary = async () => null;
+const topics = require('./topics');
+topics.assignArticleTopics = async () => null;
+const llm = require('./llm');
+const originalIsLlmEnabled = llm.isLlmEnabled;
+let llmEnabled = true;
+llm.isLlmEnabled = () => llmEnabled;
+const translate = require('./translate') as typeof import('./translate');
+const originalTranslateMarkdown = translate.translateMarkdown;
+const renderer = require('./renderer') as typeof import('./renderer');
+
+function metaFor(fileName: string, title: string, extra: Record<string, unknown> = {}) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  return {
+    fileName,
+    title,
+    author: 'author',
+    authorHandle: 'author',
+    authorAvatar: '',
+    tweetUrl: `https://x.com/author/status/${fileName.replace(/\D/g, '')}`,
+    tweetDate: '2026-12-30',
+    savedDate: '2026-12-30',
+    tweetTimestamp: nowSec,
+    savedTimestamp: nowSec,
+    contentKey: title,
+    sourceType: 'twitter' as const,
+    ...extra,
+  };
+}
+
+function seedEnglishArticle(fileName: string, title: string, paragraphs: string[]): void {
+  const articlesDir = renderer.getArticlesDir();
+  fs.mkdirSync(articlesDir, { recursive: true });
+  const html = `<!doctype html><html><body><h1 class="article-title">${title}</h1><div class="article-content">${paragraphs.map(p => `<p>${p}</p>`).join('')}</div><div class="article-footer"></div></body></html>`;
+  fs.writeFileSync(path.join(articlesDir, fileName), html, 'utf-8');
+  const meta = renderer.loadMeta().filter(m => m.fileName !== fileName);
+  meta.push(metaFor(fileName, title, { contentKey: paragraphs.join(' ').slice(0, 200) }));
+  renderer.saveMeta(meta);
+}
+
+after(() => {
+  llm.isLlmEnabled = originalIsLlmEnabled;
+  translate.translateMarkdown = originalTranslateMarkdown;
+  process.chdir(originalCwd);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+describe('permanent translation stop and LLM circuit propagation', () => {
+  it('permanently stops unchanged sources after 5 failures, skips them in scans, and retries changed source', async () => {
+    llmEnabled = true;
+    const stoppedFiles: string[] = [];
+    translate.translateMarkdown = async text => ({ text, translated: false, status: 'failed' });
+
+    for (let i = 1; i <= 5; i++) {
+      const f = `stop_${i}.html`;
+      seedEnglishArticle(f, `Stopped English article ${i}`, [
+        `This is the untranslated English body number ${i} for permanent stop verification.`,
+      ]);
+      stoppedFiles.push(f);
+      await renderer.translateArticleContent(f);
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    renderer.saveMeta(renderer.loadMeta().map(m =>
+      stoppedFiles.includes(m.fileName)
+        ? {
+            ...m,
+            translationLastStatus: 'failed' as const,
+            translationFailureCount: 5,
+            translationAttemptedAt: nowSec - 40 * 86400,
+          }
+        : m));
+
+    let translatorCalls = 0;
+    translate.translateMarkdown = async text => {
+      translatorCalls++;
+      return { text, translated: false, status: 'unchanged' as const };
+    };
+
+    assert.equal(await renderer.translateArticleContent('stop_1.html'), false);
+    assert.equal(translatorCalls, 0, 'permanently stopped source makes zero LLM calls even 40 days later');
+
+    seedEnglishArticle('fresh_a.html', 'Fresh English article A', [
+      'Brand new English body A that has never been attempted and should be translated now.',
+    ]);
+    seedEnglishArticle('fresh_b.html', 'Fresh English article B', [
+      'Brand new English body B that has never been attempted and should be translated now.',
+    ]);
+
+    const scan = await renderer.scanUntranslatedArticles();
+    assert.equal(scan.scanned, 2, 'stopped articles do not consume scan attempt budget');
+    assert.equal(translatorCalls, 4, 'only the two fresh articles call translator (body + title)');
+
+    const metaAfterScan = renderer.loadMeta();
+    for (const f of stoppedFiles) {
+      const entry = metaAfterScan.find(m => m.fileName === f)! as unknown as Record<string, unknown>;
+      assert.equal(entry.translationFailureCount, 5);
+      assert.equal(entry.translationAttemptedAt, nowSec - 40 * 86400);
+    }
+
+    // Changing source text changes the fingerprint -> must retry immediately.
+    const stop1Path = path.join(renderer.getArticlesDir(), 'stop_1.html');
+    fs.writeFileSync(
+      stop1Path,
+      fs.readFileSync(stop1Path, 'utf-8').replace('permanent stop verification', 'permanent stop verification with new content'),
+      'utf-8',
+    );
+    translatorCalls = 0;
+    assert.equal(await renderer.translateArticleContent('stop_1.html'), true);
+    assert.ok(translatorCalls > 0, 'changed source bypasses permanent stop');
+  });
+
+  it('stops remaining article batches and title translation when LLM becomes disabled mid-article', async () => {
+    const fileName = 'midrun_9001.html';
+    const paragraphs = Array.from({ length: 6 }, (_, i) =>
+      `Paragraph ${i} of a long English article used to verify mid run circuit breaking. `.padEnd(1380, ' w'));
+    seedEnglishArticle(fileName, 'Mid Run Circuit English Title', paragraphs);
+
+    let enabled = true;
+    llm.isLlmEnabled = () => enabled;
+    let translatorCalls = 0;
+    translate.translateMarkdown = async text => {
+      translatorCalls++;
+      enabled = false; // first batch trips billing cooldown
+      return { text, translated: false, status: 'failed' as const };
+    };
+    try {
+      await renderer.translateArticleContent(fileName);
+      assert.equal(translatorCalls, 1, 'later body batches and title must not call translateMarkdown after cooldown');
+    } finally {
+      llm.isLlmEnabled = () => llmEnabled;
+    }
+  });
+
+  it('preserves summary and topic retry metadata when an article is re-saved', async () => {
+    const fileName = 'keeper_777001.html';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const meta = renderer.loadMeta().filter(m => m.fileName !== fileName);
+    meta.push(metaFor(fileName, '中文标题', {
+      tweetUrl: 'https://x.com/keeper/status/777001',
+      summary: '已有中文摘要，长度足够用于测试保留字段，不需要重新生成。',
+      summaryAttemptedAt: nowSec - 3600,
+      summaryFailureCount: 3,
+      summaryLastStatus: 'failed',
+      topicAttemptedAt: nowSec - 1800,
+      topicFailureCount: 4,
+      topicLastStatus: 'failed',
+    }));
+    renderer.saveMeta(meta);
+
+    const tweet: FetchedTweet = {
+      id: '777001',
+      url: 'https://x.com/keeper/status/777001',
+      text: '这是一篇完整的中文推文正文，重新保存时应该保留摘要与主题的失败退避和停试记录，不被覆盖清空。',
+      title: '中文标题',
+      author: { name: 'keeper', screen_name: 'keeper', avatar_url: '' },
+      created_at: 'Wed Dec 30 01:00:00 +0000 2026',
+      created_timestamp: 1700000000,
+      likes: 0,
+      retweets: 0,
+      replies: 0,
+      sourceType: 'twitter',
+      media: { photos: [], videos: [] },
+    };
+    await renderer.saveTweet(tweet);
+
+    const saved = renderer.loadMeta().find(m => m.fileName === fileName) as Record<string, unknown> | undefined;
+    assert.ok(saved, 're-saved article keeps its meta entry');
+    assert.equal(saved.summaryFailureCount, 3);
+    assert.equal(saved.summaryLastStatus, 'failed');
+    assert.equal(saved.summaryAttemptedAt, nowSec - 3600);
+    assert.equal(saved.topicFailureCount, 4);
+    assert.equal(saved.topicLastStatus, 'failed');
+    assert.equal(saved.topicAttemptedAt, nowSec - 1800);
+  });
+});
