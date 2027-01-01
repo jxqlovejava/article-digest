@@ -230,4 +230,51 @@ describe('permanent translation stop and LLM circuit propagation', () => {
     const html = fs.readFileSync(path.join(renderer.getArticlesDir(), f), 'utf-8');
     assert.ok(html.includes('这是重试成功后的中文正文译文'));
   });
+
+  it('persists each finished batch so a mid-run interruption resumes only remaining non-Chinese segments', async () => {
+    llmEnabled = true;
+    const f = 'incremental_resume_9002.html';
+    const p1 = 'Alpha unique body sentence zero. ' + 'word '.repeat(280);
+    const p2 = 'Beta unique body sentence two. ' + 'term '.repeat(280);
+    seedEnglishArticle(f, '增量落盘断点续翻中文标题', [p1, p2]);
+    const htmlPath = path.join(renderer.getArticlesDir(), f);
+
+    let call = 0;
+    let sawBatch1OnDiskAtBatch2 = false;
+    translate.translateMarkdown = async (text: string) => {
+      call++;
+      if (call === 1) {
+        assert.ok(text.includes('Alpha unique'));
+        return { text: '【0】第一段已经完整翻译成中文落盘。', translated: true, status: 'translated' as const };
+      }
+      const midHtml = fs.readFileSync(htmlPath, 'utf-8');
+      sawBatch1OnDiskAtBatch2 = midHtml.includes('第一段已经完整翻译成中文落盘') && midHtml.includes('Beta unique');
+      // 模拟翻译期间并发写入 chips 补丁（在 article-content 之外）
+      fs.writeFileSync(htmlPath, midHtml.replace('<div class="article-content">', '<!--topic-chips-->并发补丁<div class="article-content">'), 'utf-8');
+      return { text, translated: false, status: 'failed' as const };
+    };
+
+    assert.equal(await renderer.translateArticleContent(f), true);
+    assert.equal(call, 2, 'two paragraphs exceed 2500 chars per batch so run as two batches');
+    assert.equal(sawBatch1OnDiskAtBatch2, true, 'batch 1 translation is on disk before batch 2 finishes');
+    const afterRun1 = fs.readFileSync(htmlPath, 'utf-8');
+    assert.ok(afterRun1.includes('第一段已经完整翻译成中文落盘'));
+    assert.ok(afterRun1.includes('Beta unique'));
+
+    const run2Inputs: string[] = [];
+    translate.translateMarkdown = async (text: string) => {
+      run2Inputs.push(text);
+      return { text: '【0】第二段在断点续翻中补翻为中文。', translated: true, status: 'translated' as const };
+    };
+    assert.equal(await renderer.translateArticleContent(f, { force: true }), true);
+    assert.equal(run2Inputs.length, 1, 'already translated Chinese segment is not retranslated');
+    assert.ok(!run2Inputs[0].includes('Alpha unique'));
+    assert.ok(run2Inputs[0].includes('Beta unique'));
+    const afterRun2 = fs.readFileSync(htmlPath, 'utf-8');
+    assert.ok(afterRun2.includes('第一段已经完整翻译成中文落盘'));
+    assert.ok(afterRun2.includes('第二段在断点续翻中补翻为中文'));
+    assert.ok(afterRun2.includes('并发补丁'), 'concurrent patch outside article-content preserved');
+    const entry = renderer.loadMeta().find(m => m.fileName === f)! as unknown as Record<string, unknown>;
+    assert.equal(entry.translationLastStatus, 'success');
+  });
 });

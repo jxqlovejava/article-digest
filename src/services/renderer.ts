@@ -3824,6 +3824,23 @@ type TextSeg = Extract<Seg, { tag: false }>;
   }
 
   if (textItems.length > 0) {
+    let persistedInner = innerOrig;
+    // 每批增量落盘：长文多批翻译耗时长，中途进程重启/蓝绿部署杀掉容器时已完成批次不丢；
+    // 重跑只挑 isNonChinese 段重翻，天然断点续翻。只替换最新 HTML 的 article-content inner，不覆盖并发补丁。
+    const persistPartial = () => {
+      const partialInner = joinSegs(segs);
+      if (!cm || partialInner === persistedInner) return;
+      try {
+        const latest = fs.readFileSync(p, 'utf-8');
+        const lc = contentRe.exec(latest);
+        if (!lc) return;
+        const start = lc.index + lc[1].length;
+        fs.writeFileSync(p, latest.substring(0, start) + partialInner + latest.substring(start + lc[2].length), 'utf-8');
+        persistedInner = partialInner;
+      } catch (e) {
+        console.error(`[async-translate] partial persist failed: ${e instanceof Error ? e.message : e}`);
+      }
+    };
     // 编号分批翻译(每次 ≤2500 字符)
     for (let off = 0; off < textItems.length; ) {
       if (!isLlmEnabled()) {
@@ -3878,6 +3895,7 @@ type TextSeg = Extract<Seg, { tag: false }>;
         if (!retry || retry.status === 'failed') translationFailed = true;
         if (retry && (retry.status !== 'failed' || retry.translated)) parseAndApply(retry.text);
       }
+      persistPartial();
       await new Promise(r => setTimeout(r, 200));
     }
   }
