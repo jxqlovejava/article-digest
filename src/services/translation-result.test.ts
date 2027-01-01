@@ -5,10 +5,12 @@ const llm = require('./llm') as typeof import('./llm');
 const translate = require('./translate') as typeof import('./translate');
 const originalChat = llm.chat;
 const originalIsLlmEnabled = llm.isLlmEnabled;
+const originalPickLlmModel = llm.pickLlmModel;
 
 after(() => {
   llm.chat = originalChat;
   llm.isLlmEnabled = originalIsLlmEnabled;
+  llm.pickLlmModel = originalPickLlmModel;
 });
 
 beforeEach(() => {
@@ -105,5 +107,35 @@ describe('translation result classification', () => {
 
     assert.deepEqual(result, { text: input, translated: false, status: 'failed' });
     assert.equal(calls, 1);
+  });
+
+  it('uses a single draft pass with larger budget for forced-thinking models and multi-pass otherwise', async () => {
+    const input = 'Long Portuguese paragraph for single-pass thinking translation. '.repeat(30);
+    const maxTokensSeen: number[] = [];
+    const usersSeen: string[] = [];
+    llm.chat = async (messages, options) => {
+      usersSeen.push(messages[1].content as string);
+      maxTokensSeen.push((options as { maxTokens?: number }).maxTokens || 0);
+      return '【终稿】思考模型单遍中文译文';
+    };
+
+    llm.pickLlmModel = () => 'k3.2-flash';
+    const thinkingResult = await translate.translateMarkdown(input);
+    assert.equal(thinkingResult.status, 'translated');
+    assert.equal(thinkingResult.text, '思考模型单遍中文译文');
+    assert.equal(usersSeen.length, 1, 'thinking model skips analysis/critique/revise');
+    assert.equal(maxTokensSeen[0], 8192);
+    assert.ok(!usersSeen[0].includes('【文章分析】'), 'analysis pass skipped so draft input stays plain');
+
+    usersSeen.length = 0;
+    maxTokensSeen.length = 0;
+    llm.chat = async messages => {
+      usersSeen.push(messages[1].content as string);
+      return usersSeen.length === 1 ? '初翻中文结果' : usersSeen.length === 2 ? '无问题' : '精修中文结果';
+    };
+    llm.pickLlmModel = () => 'deepseek-v4-flash';
+    const nonThinking = await translate.translateMarkdown(input);
+    assert.equal(nonThinking.status, 'translated');
+    assert.ok(usersSeen.length >= 2, 'non-thinking model still runs draft then critique');
   });
 });

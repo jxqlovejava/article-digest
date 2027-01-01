@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { chat, isLlmEnabled } from './llm';
+import { chat, isLlmEnabled, isThinkingEnabledFor, pickLlmModel } from './llm';
 
 // 多遍翻译:初翻(draft)→评审(critique,只诊断)→精修(revise)
 // prompt 存于 prompts/translate/*.md(提示词即代码,改后重跑即生效)
@@ -124,9 +124,14 @@ async function translateWithPassesResult(text: string, opts?: { noStripMarker?: 
   };
   const glossary = glossaryHitsFor(text);
 
+  // 强制思考模型（如 k3.2-flash，thinking 不可关）推理本身冗长，多 pass 会让 analysis/critique
+  // 反复撞 max_tokens 三连重试（实测单批 critique 三次烧 3.2 万 output token、4.5 分钟后仍回退 draft）。
+  // 思考模型只跑单遍初翻并给足预算（8192+4096=12288，实测 ~25s/批）。
+  const thinkingOnly = isThinkingEnabledFor(pickLlmModel([], { preferPro: true }));
+
   // 分析 pass(仅长文):领域/语气/术语/难点,给初翻当上下文
   let analysis = '';
-  if (text.length >= LONG_TEXT_CHARS) {
+  if (!thinkingOnly && text.length >= LONG_TEXT_CHARS) {
     try {
       analysis = await llm(
         '你是翻译前的内容分析师。用中文给出:1) 领域与体裁 2) 语气风格 3) 关键术语与难点 4) 翻译策略建议。200 字以内,分条列出。',
@@ -141,7 +146,7 @@ async function translateWithPassesResult(text: string, opts?: { noStripMarker?: 
   const draftInput = analysis ? `【文章分析】\n${analysis}\n\n【待翻译正文】\n${text}` : text;
   let draft: string;
   try {
-    draft = await llm(draftPrompt, draftInput, 4096);
+    draft = await llm(draftPrompt, draftInput, thinkingOnly ? 8192 : 4096);
   } catch (err) {
     console.error('[translate] draft pass failed, keep original:', err instanceof Error ? err.message : err);
     return failure();
@@ -160,6 +165,7 @@ async function translateWithPassesResult(text: string, opts?: { noStripMarker?: 
     return failure();
   }
   if (stripMarker(draft) === text) return success(draft);
+  if (thinkingOnly) return success(draft);
 
   // 评审(只诊断)
   let critique: string;

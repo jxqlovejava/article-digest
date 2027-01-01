@@ -189,7 +189,7 @@ function supportsThinkingParam(model: string): boolean {
   return model === 'k3.2-flash' || /^(kimi|moonshot|deepseek)/i.test(model);
 }
 
-function isThinkingEnabledFor(model: string): boolean {
+export function isThinkingEnabledFor(model: string): boolean {
   return supportsThinkingParam(model) && (model === 'k3.2-flash' || LLM_THINKING_ENABLED);
 }
 
