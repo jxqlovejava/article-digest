@@ -194,4 +194,40 @@ describe('permanent translation stop and LLM circuit propagation', () => {
     assert.equal(saved.topicLastStatus, 'failed');
     assert.equal(saved.topicAttemptedAt, nowSec - 1800);
   });
+
+  it('force bypasses permanent stop without stacking failure count toward the stop threshold', async () => {
+    llmEnabled = true;
+    const f = 'force_9001.html';
+    seedEnglishArticle(f, 'Force retry English title', [
+      'This body is still Portuguese or English and must be retranslated on demand.',
+    ]);
+    let calls = 0;
+    translate.translateMarkdown = async () => {
+      calls++;
+      return { text: '原文', translated: false, status: 'failed' as const };
+    };
+    assert.equal(await renderer.translateArticleContent(f), true, 'initial attempt runs and records failure metadata');
+    renderer.saveMeta(renderer.loadMeta().map(m => m.fileName === f
+      ? { ...m, translationLastStatus: 'failed', translationFailureCount: 5, translationAttemptedAt: Math.floor(Date.now() / 1000) }
+      : m));
+
+    calls = 0;
+    assert.equal(await renderer.translateArticleContent(f), false, 'non-force stays blocked at 5 failures');
+    assert.equal(calls, 0);
+    assert.equal(await renderer.translateArticleContent(f, { force: true }), true);
+    assert.ok(calls > 0, 'force calls translator despite cooldown and 5 prior failures');
+    let entry = renderer.loadMeta().find(m => m.fileName === f)! as unknown as Record<string, unknown>;
+    assert.equal(entry.translationFailureCount, 1, 'force starts failure count at 1 instead of 5+1');
+    assert.equal(entry.translationLastStatus, 'failed');
+
+    translate.translateMarkdown = async (text: string) => text.startsWith('【0】')
+      ? { text: '【0】这是重试成功后的中文正文译文，内容完整。', translated: true, status: 'translated' as const }
+      : { text: '重试后的中文标题', translated: true, status: 'translated' as const };
+    assert.equal(await renderer.translateArticleContent(f, { force: true }), true);
+    entry = renderer.loadMeta().find(m => m.fileName === f)! as unknown as Record<string, unknown>;
+    assert.equal(entry.translationLastStatus, 'success');
+    assert.equal(entry.translationFailureCount, 0);
+    const html = fs.readFileSync(path.join(renderer.getArticlesDir(), f), 'utf-8');
+    assert.ok(html.includes('这是重试成功后的中文正文译文'));
+  });
 });

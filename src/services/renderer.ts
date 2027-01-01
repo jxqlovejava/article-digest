@@ -3707,7 +3707,7 @@ function patchTranslationMeta(htmlFileName: string, patch: Partial<ArticleMeta>)
  * 对已保存的文章进行异步翻译:用 tag-split 替换 article-content 内纯文本,不动 HTML 标签。
  * 翻译后更新 HTML 标题、meta.json、重建索引。
  */
-async function translateArticleContentInner(htmlFileName: string): Promise<boolean> {
+async function translateArticleContentInner(htmlFileName: string, opts?: { force?: boolean }): Promise<boolean> {
   const articleMeta = loadMeta().find(m => m.fileName === htmlFileName);
   // 最后一道成本防线：隐藏内嵌文章无论由保存、补偿扫描还是直调触发都不翻译。
   if (articleMeta?.hidden) return false;
@@ -3740,8 +3740,9 @@ async function translateArticleContentInner(htmlFileName: string): Promise<boole
   if (bodyNonChinese && !titleNonChinese && !contentRe.test(rawHtml)) return false;
   const previousAttempt = articleMeta;
   const attemptedAt = Math.floor(Date.now() / 1000);
-  if (!shouldAttemptTranslation(previousAttempt, sourceFingerprint, attemptedAt)) return false;
-  const failureCount = (previousAttempt?.translationFailureCount
+  if (!opts?.force && !shouldAttemptTranslation(previousAttempt, sourceFingerprint, attemptedAt)) return false;
+  // 手动 force 重试不叠加上次失败计数，避免一次手动重试把失败次数顶到永久停试阈值
+  const failureCount = opts?.force ? 1 : (previousAttempt?.translationFailureCount
     ?? (previousAttempt?.translationLastStatus === 'failed' ? 1 : 0)) + 1;
   // Persist before awaiting the LLM: a process restart gets an escalating failure
   // backoff instead of immediately restarting the same potentially expensive work.
@@ -4047,10 +4048,10 @@ type TextSeg = Extract<Seg, { tag: false }>;
 const translationFlights = new Map<string, Promise<boolean>>();
 
 /** Save-triggered and compensation translations for one file always share work. */
-export function translateArticleContent(htmlFileName: string): Promise<boolean> {
+export function translateArticleContent(htmlFileName: string, opts?: { force?: boolean }): Promise<boolean> {
   const existing = translationFlights.get(htmlFileName);
   if (existing) return existing;
-  const promise = translateArticleContentInner(htmlFileName).finally(() => {
+  const promise = translateArticleContentInner(htmlFileName, opts).finally(() => {
     if (translationFlights.get(htmlFileName) === promise) translationFlights.delete(htmlFileName);
   });
   translationFlights.set(htmlFileName, promise);

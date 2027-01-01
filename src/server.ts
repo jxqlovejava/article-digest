@@ -483,6 +483,28 @@ export function createServer(): express.Express {
     }
   });
 
+  // 单篇手动重翻：走进程内 translateArticleContent(force)，避免外部脚本直接写 meta.json 竞争。
+  // force 绕过失败退避/24h 冷却（隐藏文章仍不翻）。
+  app.post('/api/translate/retry', async (req, res) => {
+    const { fileName } = req.body || {};
+    if (typeof fileName !== 'string' || path.basename(fileName) !== fileName || !/^[\w.-]+\.html$/.test(fileName)) {
+      res.status(400).json({ error: 'Invalid fileName' });
+      return;
+    }
+    try {
+      const { translateArticleContent } = require('./services/renderer');
+      const attempted = await translateArticleContent(fileName, { force: true });
+      if (!attempted) {
+        res.status(409).json({ error: '未发起翻译（文章不存在、已隐藏或无需翻译）' });
+        return;
+      }
+      res.json({ success: true });
+    } catch (err) {
+      console.error('[translate] retry error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Translate failed' });
+    }
+  });
+
   app.post('/api/topics/assign', async (req, res) => {
     const { fileName, force } = req.body || {};
     if (!fileName || typeof fileName !== 'string') {
