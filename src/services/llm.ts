@@ -184,13 +184,34 @@ export function pickLlmModel(
   return LLM_MODEL;
 }
 
+/** Kimi/DeepSeek accept `thinking`; OpenAI-compatible gateways (e.g. vllm-sr) reject it with HTTP 400. */
+function supportsThinkingParam(model: string): boolean {
+  return model === 'k3.2-flash' || /^(kimi|moonshot|deepseek)/i.test(model);
+}
+
+function isThinkingEnabledFor(model: string): boolean {
+  return supportsThinkingParam(model) && (model === 'k3.2-flash' || LLM_THINKING_ENABLED);
+}
+
+/** CoT reasoning_tokens count toward max_tokens; reserve headroom on top of caller's visible-output budget. */
+const THINKING_TOKEN_RESERVE = parseInt(process.env.LLM_THINKING_TOKEN_RESERVE || '4096', 10);
+const THINKING_MAX_TOKENS_CAP = 32768;
+
+function effectiveMaxTokens(model: string, requested: number | undefined, escalation = 0): number {
+  const base = requested ?? 4096;
+  if (!isThinkingEnabledFor(model)) return base;
+  return Math.min(THINKING_MAX_TOKENS_CAP, (base + THINKING_TOKEN_RESERVE) * Math.pow(2, escalation));
+}
+
 function modelRequestParams(model: string, temperature?: number) {
   const isKimi32Flash = model === 'k3.2-flash';
   return {
     // k3.2-flash rejects any other temperature and requires thinking enabled.
     temperature: isKimi32Flash ? 1 : (temperature ?? 0.3),
     // DeepSeek V4 otherwise defaults to thinking on; keep it off unless requested.
-    thinking: { type: isKimi32Flash || LLM_THINKING_ENABLED ? 'enabled' : 'disabled' },
+    ...(supportsThinkingParam(model)
+      ? { thinking: { type: isThinkingEnabledFor(model) ? 'enabled' : 'disabled' } }
+      : {}),
   };
 }
 
@@ -223,7 +244,7 @@ export async function chat(
   const body: Record<string, unknown> = {
     model,
     messages,
-    max_tokens: options.maxTokens ?? 4096,
+    max_tokens: effectiveMaxTokens(model, options.maxTokens),
     ...modelRequestParams(model, options.temperature),
   };
 
@@ -232,7 +253,10 @@ export async function chat(
   }
 
   let lastError: Error | null = null;
+  let tokenEscalation = 0;
   for (let attempt = 0; attempt < LLM_MAX_RETRIES; attempt++) {
+    // Escalate max_tokens only after empty/truncated completions, never on network errors.
+    body.max_tokens = effectiveMaxTokens(model, options.maxTokens, tokenEscalation);
     try {
       const res = await axios.post(
         url,
@@ -246,11 +270,15 @@ export async function chat(
         })
       );
       recordUsage(model, res.data?.usage, options.source);
-      const content = extractMessageText(res.data?.choices?.[0] || {}, model);
-      if (content.length > 0) {
+      const choice = res.data?.choices?.[0] || {};
+      const content = extractMessageText(choice, model);
+      // Thinking models also fail partial translations when output is cut off by length.
+      const thinkingTruncated = isThinkingEnabledFor(model) && choice.finish_reason === 'length';
+      if (content.length > 0 && !thinkingTruncated) {
         return content;
       }
-      throw new Error('Empty response from LLM');
+      tokenEscalation++;
+      throw new Error(content.length > 0 ? 'Truncated response from LLM' : 'Empty response from LLM');
     } catch (err) {
       const billingCooldown = activateBillingCooldown(err);
       lastError = new Error(friendlyLlmError(err));
@@ -281,7 +309,7 @@ async function* chatStreamOnce(
   const body: Record<string, unknown> = {
     model,
     messages,
-    max_tokens: options.maxTokens ?? 4096,
+    max_tokens: effectiveMaxTokens(model, options.maxTokens),
     stream: true,
     stream_options: { include_usage: true },
     ...modelRequestParams(model, options.temperature),
