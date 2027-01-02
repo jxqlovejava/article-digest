@@ -1856,8 +1856,8 @@ function renderIndexHtml(
     }
     .nav-search {
       display: flex; align-items: center; gap: 4px;
-      flex: 1; min-width: 0;
-      padding: 4px 12px; border: 1px solid var(--border); border-radius: 10px;
+      flex: 0 0 auto;
+      padding: 4px 14px; border: 1px solid var(--border); border-radius: 14px;
       background: #fafafa; color: var(--text-tertiary); font-size: 13px;
       cursor: pointer; text-decoration: none; transition: all 0.2s;
     }
