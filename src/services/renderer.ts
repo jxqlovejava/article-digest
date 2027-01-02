@@ -15,6 +15,7 @@ import type { ArticleTopicRef } from './topics';
 import { normalizeScrapedText, normalizeAuthorField, normalizeTitle, escapeHtmlText } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
 import { translateMarkdown, isNonChinese, shouldTranslateText } from './translate';
+import { mediaKindFromHtml, parseMediaKind, type MediaKind } from '../utils/mediaKind';
 import { stripHtmlToText, decodeTextEntities, segmentHtml, buildTranslateUnits, translateHtmlUnits } from '../utils/htmlTranslateUnits';
 import { extractTweetStatusId } from '../utils/url';
 import { isLlmEnabled } from './llm';
@@ -1489,6 +1490,8 @@ interface ArticleMeta extends TranslationAttemptMeta {
   savedTimestamp: number;
   contentKey: string;
   sourceType?: 'twitter' | 'wechat' | 'webpage';
+  /** 首页筛选维度:video 视频 / image 图文 / article 文章(视频、图文之外) */
+  mediaKind?: MediaKind;
   pinned?: boolean;
   pinnedAt?: number;
   unread?: boolean;
@@ -1603,6 +1606,23 @@ export async function deleteArticle(fileName: string): Promise<boolean> {
  *  从文章返回时加载/bfcache 都快,消除「停顿」。 */
 export const INDEX_PAGE_SIZE = 60;
 
+// 存量文章 meta 未落 mediaKind 时懒读 HTML 分类并缓存(fileName → kind);新保存直接写 meta.mediaKind。
+// 注意失效:HTML 被重存覆盖时 metaEntry.mediaKind 同步更新,故优先读 meta.mediaKind。
+const mediaKindCache = new Map<string, MediaKind>();
+
+function resolveMediaKind(m: ArticleMeta): MediaKind {
+  const fromMeta = parseMediaKind(m.mediaKind);
+  if (fromMeta) return fromMeta;
+  const cached = mediaKindCache.get(m.fileName);
+  if (cached) return cached;
+  let kind: MediaKind = 'article';
+  try {
+    kind = mediaKindFromHtml(fs.readFileSync(path.join(ARTICLES_DIR, m.fileName), 'utf-8'));
+  } catch { /* 文件不可读时回退 article */ }
+  mediaKindCache.set(m.fileName, kind);
+  return kind;
+}
+
 /** 文章 → 首页/加载更多用的紧凑项(字段与 renderList 消费一致) */
 export function toCompactArticle(a: ArticleMeta) {
   return {
@@ -1617,6 +1637,7 @@ export function toCompactArticle(a: ArticleMeta) {
     savedTimestamp: a.savedTimestamp,
     tweetTimestamp: a.tweetTimestamp,
     sourceType: a.sourceType || 'twitter',
+    mediaKind: resolveMediaKind(a),
     pinned: !!a.pinned,
     pinnedAt: a.pinnedAt || 0,
     unread: !!a.unread,
@@ -1626,8 +1647,9 @@ export function toCompactArticle(a: ArticleMeta) {
   };
 }
 
-/** 分页取可见文章(置顶在前,savedTimestamp 降序)——与首页默认排序一致 */
-export function getVisibleArticlesPage(offset: number, limit: number): { items: ReturnType<typeof toCompactArticle>[]; total: number } {
+/** 分页取可见文章(置顶在前,savedTimestamp 降序)——与首页默认排序一致;kind 为空/非法时返回全部 */
+export function getVisibleArticlesPage(offset: number, limit: number, kind?: MediaKind): { items: ReturnType<typeof toCompactArticle>[]; total: number } {
+  const pk = parseMediaKind(kind);
   const meta = loadMeta();
   const sorted = meta
     .filter(m => !m.hidden && m.fileName.endsWith('.html'))
@@ -1637,9 +1659,10 @@ export function getVisibleArticlesPage(offset: number, limit: number): { items: 
       if (a.pinned && b.pinned) return (b.pinnedAt || 0) - (a.pinnedAt || 0);
       return b.savedTimestamp - a.savedTimestamp;
     });
+  const filtered = pk ? sorted.filter(m => resolveMediaKind(m) === pk) : sorted;
   return {
-    items: sorted.slice(offset, offset + limit).map(toCompactArticle),
-    total: sorted.length,
+    items: filtered.slice(offset, offset + limit).map(toCompactArticle),
+    total: filtered.length,
   };
 }
 
@@ -1773,12 +1796,12 @@ function renderIndexHtml(
       pointer-events: none;
     }
     .nav-bar .nav-row1 { display: flex; align-items: center; gap: 8px; }
-    .nav-bar .nav-row2 { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; }
+    .nav-bar .nav-row2 { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+    .nav-bar .nav-row3 { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; flex-wrap: nowrap; }
     .nav-bar .nav-title { font-size: 20px; font-weight: 700; color: var(--text); white-space: nowrap; }
-    /* Align count with title text (hamburger 36px + row gap 8px), not with menu button */
     .nav-bar .nav-count {
-      font-size: 13px; color: var(--text-secondary); white-space: nowrap;
-      margin-left: 44px;
+      font-size: 12px; color: var(--text-secondary); white-space: nowrap;
+      margin-left: auto; flex-shrink: 0;
     }
     .hamburger {
       width: 36px; height: 36px; border: none; border-radius: 50%; flex-shrink: 0;
@@ -1789,8 +1812,10 @@ function renderIndexHtml(
     }
     .hamburger:hover { color: var(--text); }
     .hamburger svg { width: 18px; height: 18px; }
-    .sort-buttons { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
-    .header-controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .filter-group {
+      display: flex; align-items: center; gap: 2px; flex-shrink: 0;
+      background: var(--surface); border-radius: 16px; padding: 2px;
+    }
     .theme-btn, .refresh-btn {
       width: 32px; height: 32px; border: none; border-radius: 50%; flex-shrink: 0;
       background: transparent; color: var(--text-secondary); cursor: pointer;
@@ -1831,9 +1856,9 @@ function renderIndexHtml(
     }
     .nav-search {
       display: flex; align-items: center; gap: 4px;
+      flex: 1; min-width: 0;
       padding: 4px 12px; border: 1px solid var(--border); border-radius: 10px;
       background: #fafafa; color: var(--text-tertiary); font-size: 13px;
-      min-width: 100px;
       cursor: pointer; text-decoration: none; transition: all 0.2s;
     }
     [data-theme="dark"] .nav-search { background: #242424; }
@@ -1950,13 +1975,11 @@ function renderIndexHtml(
       /* 桌面端导航与居中内容列(740px,内边距 16px)对齐:左块贴列表卡片左边框,右块贴右边框 */
       .nav-bar { max-width: 740px; margin-left: auto; margin-right: auto; }
       .nav-bar .theme-btn { margin-right: -7px; }
-      .header-controls { margin-right: -10px; }
     }
     @media (max-width: 480px) {
       .nav-bar { padding: max(4px, env(safe-area-inset-top)) 16px 8px; }
       .nav-bar .nav-title { font-size: 17px; }
-      .nav-bar .nav-count { font-size: 12px; }
-      .sort-btn { padding: 4px 8px; font-size: 11px; }
+      .sort-btn { padding: 4px 6px; font-size: 11px; }
       .article-link { padding: 16px 0 16px 16px; }
       .item-actions { padding: 16px 12px 16px 4px; }
       .more-btn { display: none; }
@@ -2172,12 +2195,18 @@ function renderIndexHtml(
       搜索
     </a>
     <div class="nav-count" id="count">共 ${totalCount} 条</div>
-    <div class="header-controls">
-      <div class="sort-buttons">
-        <button class="sort-btn active" onclick="sortBy('saved')" id="btn-saved">收藏</button>
-        <button class="sort-btn" onclick="sortBy('tweet')" id="btn-tweet">更新</button>
-        <button class="sort-btn" onclick="sortBy('unread')" id="btn-unread">未读</button>
-      </div>
+  </div>
+  <div class="nav-row3" id="kindBar">
+    <div class="filter-group">
+      <button class="sort-btn active" onclick="filterByKind('all')" id="kind-all">全部</button>
+      <button class="sort-btn" onclick="filterByKind('video')" id="kind-video">视频</button>
+      <button class="sort-btn" onclick="filterByKind('image')" id="kind-image">图文</button>
+      <button class="sort-btn" onclick="filterByKind('article')" id="kind-article">文章</button>
+    </div>
+    <div class="filter-group">
+      <button class="sort-btn active" onclick="sortBy('saved')" id="btn-saved">收藏</button>
+      <button class="sort-btn" onclick="sortBy('tweet')" id="btn-tweet">更新</button>
+      <button class="sort-btn" onclick="sortBy('unread')" id="btn-unread">未读</button>
     </div>
   </div>
 </div>
@@ -2185,7 +2214,7 @@ function renderIndexHtml(
     <ul class="article-list" id="article-list">
       ${articlesBySaved.length === 0 ? '<li class="empty">还没有保存的推文</li>' : savedList}
     </ul>
-    ${totalCount > INDEX_PAGE_SIZE ? '<div class="load-more-wrap" id="loadMoreWrap"><button class="load-more-btn" onclick="loadMore()">加载更多</button></div>' : ''}
+    <div class="load-more-wrap" id="loadMoreWrap" style="${totalCount > INDEX_PAGE_SIZE ? '' : 'display:none;'}"><button class="load-more-btn" onclick="loadMore()">加载更多</button></div>
   </div>
   <script>
     let articlesData = ${dataJson};
@@ -2193,20 +2222,36 @@ function renderIndexHtml(
     const TOTAL_COUNT = ${totalCount};
     let _loadingMore = false;
     let _noMore = articlesData.length >= TOTAL_COUNT;
+    let currentKind = 'all';
+    let totalForKind = TOTAL_COUNT;
+    let _kindReqSeq = 0;
+    function updateKindCountAndPager() {
+      var countEl = document.getElementById('count');
+      if (countEl) countEl.textContent = '共 ' + totalForKind + ' 条';
+      var wrap = document.getElementById('loadMoreWrap');
+      if (wrap) {
+        wrap.style.display = _noMore ? 'none' : '';
+        if (!_noMore) wrap.innerHTML = '<button class="load-more-btn" onclick="loadMore()">加载更多</button>';
+      }
+    }
     // 启动时拉一遍最新第一页并合入,覆盖服务端嵌入的快照——
     // 否则异步翻译把文章标题改成中文后,首页列表仍显示翻译前的英文标题
     // (用户看到"列表英文、点进去中文")。
     fetch('/api/articles?offset=0&limit=' + 60)
       .then(function(r) { return r.json(); })
       .then(function(d) {
+        if (_kindReqSeq !== 0) return; // 用户已切换筛选,丢弃启动请求
         var fresh = (d && d.items) || [];
+        if (d && typeof d.total === 'number') totalForKind = d.total;
         if (fresh.length) {
           var merged = fresh.concat(articlesData.filter(function(a) {
             return !fresh.some(function(f) { return f.fileName === a.fileName; });
           }));
           articlesData = merged;
-          renderList();
         }
+        _noMore = articlesData.length >= totalForKind || fresh.length < 60;
+        updateKindCountAndPager();
+        renderList();
       })
       .catch(function() { /* 保持嵌入快照 */ });
     function loadMore() {
@@ -2215,27 +2260,62 @@ function renderIndexHtml(
       var input = document.getElementById('search-input');
       if (input && input.value.trim()) return;
       _loadingMore = true;
+      var seq = _kindReqSeq;
       var wrap = document.getElementById('loadMoreWrap');
       if (wrap) wrap.textContent = '加载中…';
-      fetch('/api/articles?offset=' + articlesData.length + '&limit=' + 60)
+      fetch('/api/articles?offset=' + articlesData.length + '&limit=' + 60 + (currentKind !== 'all' ? '&kind=' + currentKind : ''))
         .then(function(r) { return r.json(); })
         .then(function(d) {
+          if (seq !== _kindReqSeq) return;
           var items = (d && d.items) || [];
-          _noMore = items.length < 60;
+          if (d && typeof d.total === 'number') totalForKind = d.total;
           var known = {};
           articlesData.forEach(function(a) { known[a.fileName] = 1; });
           var added = items.filter(function(a) { return !known[a.fileName]; });
           articlesData = articlesData.concat(added);
+          _noMore = items.length < 60 || articlesData.length >= totalForKind;
           renderList();
-          if (wrap) {
-            if (_noMore) wrap.style.display = 'none';
-            else wrap.innerHTML = '<button class="load-more-btn" onclick="loadMore()">加载更多</button>';
-          }
           _loadingMore = false;
+          updateKindCountAndPager();
         })
         .catch(function() {
+          if (seq !== _kindReqSeq) return;
           _loadingMore = false;
-          if (wrap) wrap.innerHTML = '<button class="load-more-btn" onclick="loadMore()">加载更多</button>';
+          if (wrap) {
+            wrap.style.display = '';
+            wrap.innerHTML = '<button class="load-more-btn" onclick="loadMore()">加载更多</button>';
+          }
+        });
+    }
+    function filterByKind(kind) {
+      if (kind !== 'video' && kind !== 'image' && kind !== 'article') kind = 'all';
+      currentKind = kind;
+      ['all', 'video', 'image', 'article'].forEach(function(k) {
+        var btn = document.getElementById('kind-' + k);
+        if (btn) btn.classList.toggle('active', k === kind);
+      });
+      _kindReqSeq++;
+      var seq = _kindReqSeq;
+      _loadingMore = false;
+      _noMore = true;
+      var wrap = document.getElementById('loadMoreWrap');
+      if (wrap) wrap.style.display = 'none';
+      document.getElementById('article-list').innerHTML = '<li class="empty">加载中…</li>';
+      fetch('/api/articles?offset=0&limit=60' + (kind !== 'all' ? '&kind=' + kind : ''))
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+          if (seq !== _kindReqSeq) return;
+          articlesData = (d && d.items) || [];
+          totalForKind = (d && typeof d.total === 'number') ? d.total : articlesData.length;
+          _noMore = articlesData.length < 60 || articlesData.length >= totalForKind;
+          updateKindCountAndPager();
+          renderList();
+        })
+        .catch(function() {
+          if (seq !== _kindReqSeq) return;
+          _noMore = false;
+          _loadingMore = false;
+          renderList();
         });
     }
     // 滚到底自动加载更多
@@ -2312,7 +2392,7 @@ function renderIndexHtml(
       const data = getSortedData();
       if (data.length === 0) {
         const isUnread = document.getElementById('btn-unread').classList.contains('active');
-        list.innerHTML = '<li class="empty">' + (isUnread ? '你真棒，所有帖子都看完了！' : '还没有保存的推文') + '</li>';
+        list.innerHTML = '<li class="empty">' + (isUnread ? '你真棒，所有帖子都看完了！' : (currentKind !== 'all' ? '该分类暂无内容' : '还没有保存的推文')) + '</li>';
         return;
       }
       const isSaved = document.getElementById('btn-saved').classList.contains('active');
@@ -2402,7 +2482,8 @@ function renderIndexHtml(
       const d = await res.json();
       if (d.success) {
         articlesData = articlesData.filter(a => a.fileName !== id + '.html');
-        document.getElementById('count').textContent = '共 ' + articlesData.length + ' 条';
+        totalForKind = Math.max(0, totalForKind - 1);
+        document.getElementById('count').textContent = '共 ' + totalForKind + ' 条';
         renderList();
       }
     }
@@ -3577,6 +3658,7 @@ async function saveTweetInternal(tweet: FetchedTweet, autoArchive = true, hidden
     savedTimestamp: Math.floor(now / 1000),
     contentKey: tweet.text.substring(0, 200),
     sourceType: tweet.sourceType || 'twitter',
+    mediaKind: mediaKindFromHtml(html),
     pinned: existing ? existing.pinned : false,
     pinnedAt: existing ? existing.pinnedAt : undefined,
     unread: existing ? existing.unread : true,

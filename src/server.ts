@@ -61,7 +61,8 @@ export function createServer(): express.Express {
     const limit = Math.min(Math.max(1, parseInt(String(req.query.limit || '60'), 10) || 60), 200);
     try {
       const { getVisibleArticlesPage } = require('./services/renderer');
-      const page = getVisibleArticlesPage(offset, limit);
+      const { parseMediaKind } = require('./utils/mediaKind');
+      const page = getVisibleArticlesPage(offset, limit, parseMediaKind(req.query.kind));
       res.json({ success: true, items: page.items, total: page.total });
     } catch (err) {
       console.error('[api/articles] Error:', err);
