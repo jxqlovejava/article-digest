@@ -49,8 +49,13 @@ function decodeNumericEntity(body: string): string {
   }
 }
 
+/** Escape plain text for an HTML text node. Quotes stay literal (never produce &amp;quot; / &quot;). */
+export function escapeHtmlText(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 /** One pass of HTML entity decoding (named + numeric). &amp; handled last via named map. */
-function decodeHtmlEntitiesOnce(text: string): string {
+export function decodeHtmlEntitiesOnce(text: string): string {
   // Numeric first: &#123; &#x1F4A9;
   let s = text.replace(/&#(x?[0-9a-fA-F]+);/g, (_m, body: string) => {
     const ch = decodeNumericEntity(body);

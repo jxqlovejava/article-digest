@@ -65,6 +65,20 @@ export function isNonChinese(text: string): boolean {
   return han < nonHan * 0.2;                        // 其他文字主导且汉字 <20%
 }
 
+/**
+ * HTML 翻译单元的送翻判定:保留 isNonChinese 的文章/段落级规则,同时放行
+ * 整单元级短外文(如表头 `O que é`、被旧 tag-split 切碎遗留的 `para o`),
+ * 但排除纯数字/标点(`.`、`2024`)与纯大写缩写(`API`、`GPT`)和已含汉字的单元。
+ */
+export function shouldTranslateText(text: string): boolean {
+  if (isNonChinese(text)) return true;
+  const s = text.normalize('NFKC');
+  if (/[一-鿿]/.test(s)) return false;
+  const letters = (s.match(/\p{L}/gu) || []).length;
+  if (letters < 2) return false;
+  return /\p{Ll}/u.test(s) || /[぀-ゟ゠-ヿ가-힯]/.test(s);
+}
+
 /** 按空行块切分,每批 ≤ maxChars(不切断段落) */
 export function splitIntoBatches(text: string, maxChars = BATCH_CHARS): string[] {
   const paras = text.split(/\n{2,}/);
@@ -222,8 +236,8 @@ export function markdownInlineToHtml(escaped: string): string {
 }
 
 /** 入口:非中文才翻,分块多遍翻译后按原样拼回 */
-export async function translateMarkdown(text: string): Promise<TranslationResult> {
-  if (!isNonChinese(text)) return { text, translated: false, status: 'unchanged' };
+export async function translateMarkdown(text: string, opts?: { allowShort?: boolean }): Promise<TranslationResult> {
+  if (!opts?.allowShort && !isNonChinese(text)) return { text, translated: false, status: 'unchanged' };
   if (!isLlmEnabled()) return { text, translated: false, status: 'failed' };
   // NFKC 归一化输入再翻:X 花式字体(𝗘𝘃𝗲𝗿𝘆𝘁𝗵𝗶𝗻𝗴 数学粗体/全角字母)直接喂给
   // LLM 时,输出常保留花体样式、短标题甚至会触发提示词结构回显(【原文】…泄漏)。

@@ -12,9 +12,10 @@ import { extractOpinions } from './opinions';
 import { generateArticleSummary } from './summary';
 import { assignArticleTopics } from './topics';
 import type { ArticleTopicRef } from './topics';
-import { normalizeScrapedText, normalizeAuthorField, normalizeTitle } from '../utils/textDecode';
+import { normalizeScrapedText, normalizeAuthorField, normalizeTitle, escapeHtmlText } from '../utils/textDecode';
 import { isCosEnabled, uploadToCos, type CosKind } from './cos';
-import { translateMarkdown, isNonChinese, markdownInlineToHtml, normalizeStylizedText } from './translate';
+import { translateMarkdown, isNonChinese, shouldTranslateText } from './translate';
+import { stripHtmlToText, decodeTextEntities, segmentHtml, buildTranslateUnits, translateHtmlUnits } from '../utils/htmlTranslateUnits';
 import { extractTweetStatusId } from '../utils/url';
 import { isLlmEnabled } from './llm';
 import {
@@ -3704,7 +3705,7 @@ function patchTranslationMeta(htmlFileName: string, patch: Partial<ArticleMeta>)
 }
 
 /**
- * 对已保存的文章进行异步翻译:用 tag-split 替换 article-content 内纯文本,不动 HTML 标签。
+ * 对已保存的文章进行异步翻译:行内标签聚合成整句单元送翻,译文原位回填(属性保留)。
  * 翻译后更新 HTML 标题、meta.json、重建索引。
  */
 async function translateArticleContentInner(htmlFileName: string, opts?: { force?: boolean }): Promise<boolean> {
@@ -3717,27 +3718,27 @@ async function translateArticleContentInner(htmlFileName: string, opts?: { force
   // 检查原文是否非中文
   const origPath = p.replace(/\.html$/, '.orig.md');
   const rawHtml = fs.readFileSync(p, 'utf-8');
-  let checkText: string;
-  if (fs.existsSync(origPath)) {
-    checkText = fs.readFileSync(origPath, 'utf-8');
-  } else {
-    checkText = rawHtml.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
-  }
-  const stripTags = (s: string) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const hasOrig = fs.existsSync(origPath);
+  const checkText = hasOrig ? fs.readFileSync(origPath, 'utf-8') : stripHtmlToText(rawHtml);
+  const stripTags = stripHtmlToText;
   const origTitle = (rawHtml.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/) || [])[1] || '';
+  const contentRe = /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/;
   // 正文/标题解耦门控:双语推文(中文引子+外文原文,如"以下是原文:...")整体占比
   // 判为"中文",旧实现在此直接 return,标题翻译路径永远走不到
   // (jexchan_2122499763778335098 标题漏翻 bug)。标题非中文时仍要走标题翻译。
+  // 正文整体判中文时,再按翻译单元兜底短外文片段(如表头 `O que é`、残留 `para o`)。
   const bodyNonChinese = isNonChinese(checkText);
-  const titleNonChinese = isNonChinese(stripTags(origTitle));
-  if (!bodyNonChinese && !titleNonChinese) return false;
-  const contentRe = /(<div class="article-content">)([\s\S]*?)(<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay"))/;
-  const sourceBody = fs.existsSync(origPath)
-    ? checkText
-    : contentRe.exec(rawHtml)?.[2] || checkText;
-  const sourceFingerprint = translationSourceFingerprint(sourceBody, stripTags(origTitle));
+  const cmEarly = contentRe.exec(rawHtml);
+  const hasShortUntranslated = !bodyNonChinese && !!cmEarly &&
+    buildTranslateUnits(segmentHtml(cmEarly[2])).some(u => shouldTranslateText(u.plain));
+  const runBody = bodyNonChinese || hasShortUntranslated;
+  const plainOrigTitle = stripTags(origTitle);
+  const titleNonChinese = shouldTranslateText(plainOrigTitle);
+  if (!runBody && !titleNonChinese) return false;
+  const sourceBody = hasOrig ? checkText : (cmEarly?.[2] || checkText);
+  const sourceFingerprint = translationSourceFingerprint(sourceBody, plainOrigTitle);
   // 没有正文容器且标题也无需翻译时不会发起 LLM 请求，不能先记一次失败。
-  if (bodyNonChinese && !titleNonChinese && !contentRe.test(rawHtml)) return false;
+  if (runBody && !titleNonChinese && !cmEarly) return false;
   const previousAttempt = articleMeta;
   const attemptedAt = Math.floor(Date.now() / 1000);
   if (!opts?.force && !shouldAttemptTranslation(previousAttempt, sourceFingerprint, attemptedAt)) return false;
@@ -3753,83 +3754,25 @@ async function translateArticleContentInner(htmlFileName: string, opts?: { force
     translationFailureCount: failureCount,
   });
   let translationFailed = !isLlmEnabled();
-  if (bodyNonChinese) console.log(`[async-translate] starting ${htmlFileName}`);
+  if (runBody) console.log(`[async-translate] starting ${htmlFileName}`);
 
-  // ---- tag-split helper (same as translate-foreign-articles.ts) ----
-  type Seg = { tag: true; raw: string } | { tag: false; raw: string; trans?: string };
-type TextSeg = Extract<Seg, { tag: false }>;
-  const PROTECT_RE = /<\x2f?(pre|code|script|style)\b[^>]*>/gi;
-
-  const segHtml = (html: string): Seg[] => {
-    const stack: { tag: string; start: number }[] = [];
-    const rawRanges: [number, number][] = [];
-    for (const m of html.matchAll(PROTECT_RE)) {
-      const isClose = m[0][1] === '\x2f', tagName = m[1].toLowerCase();
-      if (isClose) {
-        if (stack.length > 0 && stack[stack.length - 1].tag === tagName) {
-          const open = stack.pop()!;
-          if (stack.length === 0) rawRanges.push([open.start, m.index! + m[0].length]);
-        }
-      } else stack.push({ tag: tagName, start: m.index! });
-    }
-    const skipRanges: [number, number][] = [];
-    for (const r of rawRanges.sort((a, b) => a[0] - b[0])) {
-      if (skipRanges.length > 0 && r[0] < skipRanges[skipRanges.length - 1][1])
-        skipRanges[skipRanges.length - 1][1] = Math.max(skipRanges[skipRanges.length - 1][1], r[1]);
-      else skipRanges.push(r);
-    }
-    const segs: Seg[] = [];
-    let i = 0, textStart = -1, skipIdx = 0;
-    while (i < html.length) {
-      if (skipIdx < skipRanges.length && i === skipRanges[skipIdx][0]) {
-        if (textStart >= 0) { segs.push({ tag: false, raw: html.slice(textStart, i) }); textStart = -1; }
-        segs.push({ tag: true, raw: html.slice(skipRanges[skipIdx][0], skipRanges[skipIdx][1]) });
-        i = skipRanges[skipIdx][1]; skipIdx++; continue;
-      }
-      if (html[i] === '<') {
-        if (textStart >= 0) { segs.push({ tag: false, raw: html.slice(textStart, i) }); textStart = -1; }
-        const tagEnd = html.indexOf('>', i);
-        if (tagEnd === -1) { textStart = i + 1; break; }
-        segs.push({ tag: true, raw: html.slice(i, tagEnd + 1) });
-        i = tagEnd + 1; continue;
-      }
-      if (textStart < 0) textStart = i;
-      i++;
-    }
-    if (textStart >= 0) segs.push({ tag: false, raw: html.slice(textStart) });
-    return segs;
-  };
-  const joinSegs = (segs: Seg[]): string => segs.map(s => (s.tag ? s.raw : s.trans ?? s.raw)).join('');
-  const dec = (s: string) => s.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-  const enc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-
-  // ---- 1. 读 HTML, 定位 article-content(仅正文非中文时) ----
+  // ---- 1. 读 HTML, 定位 article-content(仅正文需翻译时) ----
   let html = rawHtml;
-  const cm = bodyNonChinese ? contentRe.exec(html) : null;
-  if (bodyNonChinese && !cm) {
+  const cm = runBody ? contentRe.exec(html) : null;
+  if (runBody && !cm) {
     console.log(`[async-translate] ${htmlFileName} no content div`);
     if (!titleNonChinese) return false;
   }
-
   const innerOrig = cm ? cm[2] : '';
+  let newInner = innerOrig;
 
-  // ---- 2. tag-split: 翻译纯文本段 ----
-  const segs = innerOrig ? segHtml(innerOrig) : [];
-  const textItems: { text: string; seg: TextSeg }[] = [];
-  for (const s of segs) {
-    if (!s.tag) {
-      const t = dec(s.raw).trim();
-      if (t && isNonChinese(t)) textItems.push({ text: t, seg: s as TextSeg });
-    }
-  }
-
-  if (textItems.length > 0) {
+  // ---- 2. 行内聚合单元翻译(保留行内标签属性,原子单位不拆句) ----
+  if (runBody && cm) {
     let persistedInner = innerOrig;
     // 每批增量落盘：长文多批翻译耗时长，中途进程重启/蓝绿部署杀掉容器时已完成批次不丢；
-    // 重跑只挑 isNonChinese 段重翻，天然断点续翻。只替换最新 HTML 的 article-content inner，不覆盖并发补丁。
-    const persistPartial = () => {
-      const partialInner = joinSegs(segs);
-      if (!cm || partialInner === persistedInner) return;
+    // 只替换最新 HTML 的 article-content inner，不覆盖并发补丁。
+    const persistPartial = (partialInner: string) => {
+      if (partialInner === persistedInner) return;
       try {
         const latest = fs.readFileSync(p, 'utf-8');
         const lc = contentRe.exec(latest);
@@ -3841,79 +3784,37 @@ type TextSeg = Extract<Seg, { tag: false }>;
         console.error(`[async-translate] partial persist failed: ${e instanceof Error ? e.message : e}`);
       }
     };
-    // 编号分批翻译(每次 ≤2500 字符)
-    for (let off = 0; off < textItems.length; ) {
-      if (!isLlmEnabled()) {
-        translationFailed = true;
-        break;
-      }
-      const batch: typeof textItems = [];
-      let batchLen = 0;
-      while (off < textItems.length && batchLen + textItems[off].text.length <= 2500) {
-        batch.push(textItems[off]);
-        batchLen += textItems[off].text.length;
-        off++;
-      }
-      const numbered = batch.map((item, i) => `【${i}】${item.text}`).join('\n\n');
-      // 解析编号译文并回填；有效编号但与原文相同是 unchanged，不是请求失败。
-      const parseAndApply = (raw: string): { parsed: number; changed: number } => {
-        const parts = raw.split(/【(\d+)】/);
-        const translated = new Map<number, string>();
-        for (let i = 1; i + 1 < parts.length; i += 2) {
-          const idx = parseInt(parts[i], 10);
-          if (!isNaN(idx)) translated.set(idx, parts[i + 1].trim());
-        }
-        let changed = 0;
-        for (let i = 0; i < batch.length; i++) {
-          const tr = translated.get(i);
-          // 译文自发的 markdown 行内标记(**智能体**)/花体字符(𝗴𝗶𝘁𝗵𝘂𝗯)在回填 HTML
-          // 前转换成真实标签/ASCII,否则字面星号、花体会原样显示(历史 bug:28 处/篇)
-          if (tr && dec(tr) !== batch[i].text) {
-            batch[i].seg.trans = markdownInlineToHtml(normalizeStylizedText(enc(tr)));
-            changed++;
-          }
-        }
-        return { parsed: translated.size, changed };
-      };
-
-      const out = await translateMarkdown(numbered).catch((e: unknown) => {
-        console.error(`[async-translate] batch fail: ${e instanceof Error ? e.message : e}`);
-        return null;
-      });
-      if (!out || out.status === 'failed') translationFailed = true;
-      // chat() 已负责网络重试。这里只有“请求成功但编号格式漂移”才立即重试；
-      // 请求失败或有效 unchanged 响应都交给持久化冷却策略，不再复制一整轮请求。
-      const canParse = !!out && (out.status !== 'failed' || out.translated);
-      const parsed = canParse ? parseAndApply(out.text).parsed : 0;
-      if (out && out.status !== 'failed' && parsed === 0) {
-        console.log(`[async-translate] ${htmlFileName} batch had no numbered translations, retry once`);
-        await new Promise(r => setTimeout(r, 600));
-        const retry = await translateMarkdown(numbered).catch((e: unknown) => {
-          console.error(`[async-translate] batch retry fail: ${e instanceof Error ? e.message : e}`);
+    const trRes = await translateHtmlUnits({
+      inner: innerOrig,
+      shouldTranslate: shouldTranslateText,
+      shouldContinue: () => isLlmEnabled(),
+      batchDelayMs: 200,
+      translateBatch: async (numbered) => {
+        const out = await translateMarkdown(numbered, { allowShort: true }).catch((e: unknown) => {
+          console.error(`[async-translate] batch fail: ${e instanceof Error ? e.message : e}`);
           return null;
         });
-        if (!retry || retry.status === 'failed') translationFailed = true;
-        if (retry && (retry.status !== 'failed' || retry.translated)) parseAndApply(retry.text);
-      }
-      persistPartial();
-      await new Promise(r => setTimeout(r, 200));
-    }
+        if (!out) return null;
+        return { text: out.text, failed: out.status === 'failed', parseOnFailed: out.translated };
+      },
+      onBatchDone: persistPartial,
+      log: (msg) => console.log(`[async-translate] ${htmlFileName} ${msg}`),
+    });
+    newInner = trRes.inner;
+    if (trRes.failed) translationFailed = true;
   }
 
-  // ---- 3. 拼接译文；实际回填延迟到写盘前，避免覆盖并发补丁 ----
-  const newInner = joinSegs(segs);
-
-  // ---- 4. 更新标题(单独翻译原标题,不用正文第一行) ----
+  // ---- 3. 更新标题(单独翻译原标题,不用正文第一行) ----
   let newTitle = '';
   let titleAttemptFailed = false;
-  if (origTitle && isNonChinese(stripTags(origTitle)) && isLlmEnabled()) {
+  if (origTitle && titleNonChinese && isLlmEnabled()) {
     try {
-      const titleTrans = await translateMarkdown(stripTags(origTitle));
+      const titleTrans = await translateMarkdown(plainOrigTitle, { allowShort: true });
       if (titleTrans.status === 'failed') translationFailed = true;
       if (titleTrans.translated) {
         // 剥掉 LLM 常在标题前加的 markdown `# ` 标记(历史 bug: 标题变成
         // "# 第一性原理：产品经理的核心技能")
-        const t = normalizeTitle(titleTrans.text.split('\n')[0]).substring(0, 80);
+        const t = normalizeTitle(decodeTextEntities(titleTrans.text.split('\n')[0])).substring(0, 80);
         // 译文必须含汉字才算成功;纯外文品牌名标题 LLM 原样返回时记冷却标记,
         // 防补偿扫描每 30 分钟对同一标题反复调 LLM(死循环烧 token)
         if (t && /[一-鿿]/.test(t)) newTitle = t;
@@ -3927,10 +3828,10 @@ type TextSeg = Extract<Seg, { tag: false }>;
       console.error(`[async-translate] title translate failed: ${e instanceof Error ? e.message : e}`);
     }
   }
-  if (!newTitle) newTitle = normalizeTitle(origTitle).substring(0, 80);
+  if (!newTitle) newTitle = normalizeTitle(plainOrigTitle).substring(0, 80);
 
   const bodyChanged = !!cm && newInner !== innerOrig;
-  const titleChanged = !!newTitle && newTitle !== stripTags(origTitle);
+  const titleChanged = !!newTitle && newTitle !== plainOrigTitle;
   translationFailed = translationFailed || !isLlmEnabled();
   if (!bodyChanged && !titleChanged) {
     patchTranslationMeta(htmlFileName, {
@@ -3953,10 +3854,11 @@ type TextSeg = Extract<Seg, { tag: false }>;
     html = html.substring(0, contentStart) + newInner + html.substring(contentStart + latestContent[2].length);
   }
   if (newTitle) {
-    const ht = enc(newTitle);
-    html = html.replace(/<h1 class="article-title">[\s\S]*?<\/h1>/, `<h1 class="article-title">${ht}</h1>`);
-    html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>${ht}</title>`);
-    html = html.replace(/var title = "[^"]*";/, `var title = "${ht.replace(/"/g, '\\"')}";`);
+    const ht = escapeHtmlText(newTitle);
+    const jsTitle = newTitle.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/</g, '\\x3c');
+    html = html.replace(/<h1 class="article-title">[\s\S]*?<\/h1>/, () => `<h1 class="article-title">${ht}</h1>`);
+    html = html.replace(/<title>[\s\S]*?<\/title>/, () => `<title>${ht}</title>`);
+    html = html.replace(/var title = "(?:[^"\\]|\\.)*";/, () => `var title = "${jsTitle}";`);
   }
 
   fs.writeFileSync(p, html, 'utf-8');
@@ -3972,7 +3874,7 @@ type TextSeg = Extract<Seg, { tag: false }>;
       ...(bodyChanged ? { contentKey: stripTags(newInner).substring(0, 200) } : {}),
       ...(titleAttemptFailed ? { titleTranslateAttemptedAt: attemptedAt } : {}),
       // 标题已改写时同步指纹，否则下一轮会把译文标题误判为源文变化并重跑正文。
-      translationSourceFingerprint: translationSourceFingerprint(sourceBody, stripTags(newTitle || origTitle)),
+      translationSourceFingerprint: translationSourceFingerprint(sourceBody, stripTags(newTitle || plainOrigTitle)),
       translationAttemptedAt: attemptedAt,
       translationLastStatus: translationFailed ? 'failed' : 'success',
       translationFailureCount: translationFailed ? failureCount : 0,
@@ -4079,17 +3981,14 @@ export function translateArticleContent(htmlFileName: string, opts?: { force?: b
 /** 提取文章 h1 标题纯文本(标题独立翻译检测用,补偿扫描/翻译管道共用) */
 export function extractArticleTitleText(html: string): string {
   const m = (html.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/) || [])[1] || '';
-  return m.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim();
+  return stripHtmlToText(m);
 }
 
 /** 判定文章正文是否仍为外文(未翻译)——供补偿扫描探测 */
 export function isArticleUntranslated(html: string): boolean {
   const m = /<div class="article-content">([\s\S]*?)<\/div>\s*(?:<div class="article-footer"|<div class="share-overlay")/.exec(html);
   if (!m) return false;
-  const text = m[1]
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/\s+/g, ' ').trim();
+  const text = stripHtmlToText(m[1]);
   if (text.length < 20) return false;
   return isNonChinese(text);
 }

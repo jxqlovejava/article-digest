@@ -3,20 +3,18 @@
  *
  * 存量批量:把知识库里所有非中文文章(英/西/日/韩…)翻译成中文(标题+正文)。
  *
- * ## 策略:tag-split — 只翻译纯文本,不动 HTML 标签
+ * ## 策略:行内聚合翻译单元(与 renderer 异步翻译共用 src/utils/htmlTranslateUnits.ts)
  *
- * 旧方案把带 HTML 标签的整块发给 LLM → LLM 可能损坏标签/合并段落/乱编号
- * → 排版坏 + 翻译残留英文。新方案:
- *
- *   1. 把 article-content 内部 HTML 切成 [tag, text, tag, text, …]
- *   2. 仅提取纯文本片段,判断 isNonChinese 后分组编号
- *   3. 多遍翻译流水线(初翻→评审→精修, prompts/translate/*.md, 纯文本输入)
- *   4. 翻译后的纯文本插回原 HTML 结构——标签零接触
+ * 1. 行内标签(`<strong>` 等)不切断句子,整句作为一个单元送翻,避免碎片漏翻(`para o`)
+ * 2. 输入先 `decodeTextEntities` 解码 `&quot;`/`&amp;quot;`,输出只 `escapeHtmlText` 转义 `&<>`,
+ *    杜绝 `&amp;quot;` 双重转义
+ * 3. 单元级 `shouldTranslateText` 放行 `O que é` 等完整短外文,跳过纯数字/缩写/已含汉字单元
+ * 4. 译文校验行内标签序列后原位回填原标签(属性保留),校验失败回退纯文本回填
  *
  *   标题同样纯文本翻译,同步 <title>、<h1>、var title、meta.json、FTS 索引
  *
  * 原文备份 <file>.bak-trans;meta.json 备份 meta.json.bak-trans
- * 翻译失败(任一步抛错)从 .bak-trans 恢复,不影响其他文章。
+ * 翻译失败(HTML 写盘前任一步抛错)从 .bak-trans 恢复,不影响其他文章。
  *
  * Usage:
  *   DRY=1 npx ts-node scripts/translate-foreign-articles.ts   # 只探测
@@ -27,7 +25,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { isLlmEnabled } from '../src/services/llm';
-import { isNonChinese, translateWithPasses, markdownInlineToHtml, normalizeStylizedText } from '../src/services/translate';
+import { isNonChinese, shouldTranslateText, translateMarkdown, translateWithPasses } from '../src/services/translate';
+import { normalizeTitle, escapeHtmlText } from '../src/utils/textDecode';
+import { stripHtmlToText, translateHtmlUnits } from '../src/utils/htmlTranslateUnits';
 import { insertArticle as insertSearchArticle, generateEmbedding } from '../src/services/search';
 
 const BASE = path.join(__dirname, '..');
@@ -36,167 +36,7 @@ const META_PATH = path.join(BASE, 'data', 'meta.json');
 const DRY = process.env.DRY === '1';
 const ONLY = process.env.ONLY || '';
 
-// ---- HTML 实体编解码 ----
-
-function decodeEntities(s: string): string {
-  return s
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ')
-    .replace(/&#(\d+);/g, (_m: string, n: string) => String.fromCharCode(parseInt(n, 10)));
-}
-function encodeEntities(s: string): string {
-  return s
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-function stripTags(html: string): string {
-  return html
-    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ')
-    .replace(/\s+/g, ' ').trim();
-}
-
-// ---- HTML 分段: [tag, text, tag, text, ...] —— 正文里只 text 片段可能需翻译 ----
-
-type Seg =
-  | { tag: true; raw: string }
-  | { tag: false; raw: string; trans?: string };
-
-/**
- * 把 HTML 切分为 tag/text 序列。
- *
- * 两遍策略:
- *   1) 窄正则只找 <pre>/<code>/<script>/<style> 的配对,算出保护区间(原样保留)
- *   2) 用 FSM 走 HTML,保护区间整体作为一个 "tag" 段输出,其余正常 tag/text 分切
- *
- * 这样保护区域内的 `<` `>` (如代码中 a < b) 不会干扰解析,内容也不会丢失。
- */
-function segmentHtml(html: string): Seg[] {
-  const PROTECT = new Set(['pre', 'code', 'script', 'style']);
-
-  // Phase 1: 找保护区间
-  const protectRe = /<\/?(pre|code|script|style)\b[^>]*>/gi;
-  const stack: { tag: string; start: number }[] = [];
-  const rawRanges: [number, number][] = [];
-  for (const m of html.matchAll(protectRe)) {
-    const isClose = m[0][1] === '/';
-    const tagName = m[1].toLowerCase();
-    if (isClose) {
-      if (stack.length > 0 && stack[stack.length - 1].tag === tagName) {
-        const open = stack.pop()!;
-        if (stack.length === 0) rawRanges.push([open.start, m.index! + m[0].length]);
-      }
-    } else {
-      stack.push({ tag: tagName, start: m.index! });
-    }
-  }
-  // 合并嵌套区间(取最外层)
-  const skipRanges: [number, number][] = [];
-  for (const r of rawRanges.sort((a, b) => a[0] - b[0])) {
-    if (skipRanges.length > 0 && r[0] < skipRanges[skipRanges.length - 1][1]) {
-      skipRanges[skipRanges.length - 1][1] = Math.max(skipRanges[skipRanges.length - 1][1], r[1]);
-    } else {
-      skipRanges.push(r);
-    }
-  }
-
-  // Phase 2: 走 HTML,保护区间整体吐出
-  const segs: Seg[] = [];
-  let i = 0;
-  let textStart = -1;
-  let skipIdx = 0;
-
-  while (i < html.length) {
-    // 是否进入保护区间?
-    if (skipIdx < skipRanges.length && i === skipRanges[skipIdx][0]) {
-      if (textStart >= 0) {
-        const raw = html.slice(textStart, i);
-        if (raw) segs.push({ tag: false, raw });
-        textStart = -1;
-      }
-      segs.push({ tag: true, raw: html.slice(skipRanges[skipIdx][0], skipRanges[skipIdx][1]) });
-      i = skipRanges[skipIdx][1];
-      skipIdx++;
-      continue;
-    }
-
-    if (html[i] === '<') {
-      if (textStart >= 0) {
-        const raw = html.slice(textStart, i);
-        if (raw) segs.push({ tag: false, raw });
-        textStart = -1;
-      }
-      const tagEnd = html.indexOf('>', i);
-      if (tagEnd === -1) { textStart = i + 1; break; }
-      segs.push({ tag: true, raw: html.slice(i, tagEnd + 1) });
-      i = tagEnd + 1;
-      continue;
-    }
-
-    if (textStart < 0) textStart = i;
-    i++;
-  }
-
-  if (textStart >= 0) {
-    const raw = html.slice(textStart);
-    if (raw) segs.push({ tag: false, raw });
-  }
-
-  return segs;
-}
-
-/** 把 segments 拼回 HTML */
-function joinSegs(segs: Seg[]): string {
-  return segs.map(s => (s.tag ? s.raw : s.trans ?? s.raw)).join('');
-}
-
-// ---- 纯文本批量翻译（编号输入→编号输出） ----
-
-/**
- * 把一批纯文本文段编号后送多遍流水线翻译,解析结果回填。
- * 编号解析失败或翻译与原文无差异的文段保留原文(不上传改动)。
- */
-async function translateBatchTexts(items: { text: string; target: { trans?: string } }[]): Promise<void> {
-  if (items.length === 0) return;
-
-  // 只送 isNonChinese=true 的（不会出现 false 的,但防御性检查）
-  const active = items.filter(i => isNonChinese(i.text));
-  if (active.length === 0) return;
-
-  // 建立编号映射: 全局的 idx → items 下标
-  const idxMap = new Map<number, number>();
-  const numberedLines: string[] = [];
-  active.forEach((item, localI) => {
-    const globalI = items.indexOf(item);
-    idxMap.set(localI, globalI);
-    numberedLines.push(`【${localI}】${item.text}`);
-  });
-
-  const input = numberedLines.join('\n\n');
-  const out = await translateWithPasses(input, { noStripMarker: true });
-
-  // 解析 【n】content
-  const parts = out.split(/【(\d+)】/);
-  const translated = new Map<number, string>();
-  for (let i = 1; i + 1 < parts.length; i += 2) {
-    const localI = parseInt(parts[i], 10);
-    if (!isNaN(localI)) translated.set(localI, parts[i + 1].trim());
-  }
-
-  // 回填:改变了的才标记。译文自发的 markdown 行内标记(**智能体**)/花体字符
-  // (𝗴𝗶𝘁𝗵𝘂𝗯)先转换成真实标签/ASCII,否则字面星号、花体会原样显示
-  for (const [localI, text] of translated) {
-    const globalI = idxMap.get(localI);
-    if (globalI === undefined) continue;
-    const orig = items[globalI].text;
-    if (text && decodeEntities(text) !== decodeEntities(orig)) {
-      items[globalI].target.trans = markdownInlineToHtml(normalizeStylizedText(encodeEntities(text)));
-    }
-  }
-}
+const stripTags = stripHtmlToText;
 
 /** 提取 article-content 内部 HTML */
 function extractContentInner(html: string): { inner: string; start: number; end: number } | null {
@@ -249,43 +89,28 @@ async function main() {
     try {
       // 1. 标题 (纯文本翻译)
       const oldTitle = stripTags(html.match(/<h1 class="article-title">([\s\S]*?)<\/h1>/)?.[1] || '');
-      const newTitle = (await translateWithPasses(oldTitle, { noStripMarker: false }))
-        .replace(/<[^>]+>/g, '').trim();
-      html = html.replace(/<h1 class="article-title">[\s\S]*?<\/h1>/, `<h1 class="article-title">${encodeEntities(newTitle)}</h1>`);
-      html = html.replace(/<title>[\s\S]*?<\/title>/, `<title>${encodeEntities(newTitle)}</title>`);
-      html = html.replace(/var title = "[\s\S]*?";/, `var title = "${encodeEntities(newTitle).replace(/"/g, '\\"')}";`);
+      const newTitle = (normalizeTitle((await translateWithPasses(oldTitle, { noStripMarker: false })).replace(/<[^>]+>/g, '')) || oldTitle).substring(0, 80);
+      const ht = escapeHtmlText(newTitle);
+      const jsTitle = newTitle.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/</g, '\\x3c');
+      html = html.replace(/<h1 class="article-title">[\s\S]*?<\/h1>/, () => `<h1 class="article-title">${ht}</h1>`);
+      html = html.replace(/<title>[\s\S]*?<\/title>/, () => `<title>${ht}</title>`);
+      html = html.replace(/var title = "(?:[^"\\]|\\.)*";/, () => `var title = "${jsTitle}";`);
 
-      // 2. 正文 (tag-split 策略)
+      // 2. 正文 (行内聚合翻译单元)
       const c = extractContentInner(html);
       if (!c) throw new Error('content div not found');
 
-      const segs = segmentHtml(c.inner);
-      // 收集需翻译的文本段(只有 non-tag segment 含有 trans 属性)
-      const textItems: { text: string; target: { trans?: string; raw: string } }[] = [];
-      for (const s of segs) {
-        if (!s.tag) {
-          const text = decodeEntities(s.raw);
-          if (text.trim() && isNonChinese(text)) {
-            textItems.push({ text, target: s });
-          }
-        }
-      }
-
-      // 按 ~2500 字符分批
-      for (let off = 0; off < textItems.length; ) {
-        const batch: typeof textItems = [];
-        let batchLen = 0;
-        while (off < textItems.length && batchLen + textItems[off].text.length <= 2500) {
-          batch.push(textItems[off]);
-          batchLen += textItems[off].text.length;
-          off++;
-        }
-        await translateBatchTexts(batch);
-        await new Promise(r => setTimeout(r, 300));
-      }
-
-      // 拼回 inner HTML
-      const newInner = joinSegs(segs);
+      const trRes = await translateHtmlUnits({
+        inner: c.inner,
+        shouldTranslate: shouldTranslateText,
+        shouldContinue: () => isLlmEnabled(),
+        batchDelayMs: 300,
+        translateBatch: async (numbered) => {
+          const out = await translateMarkdown(numbered, { allowShort: true });
+          return { text: out.text, failed: out.status === 'failed', parseOnFailed: out.translated };
+        },
+      });
+      const newInner = trRes.inner;
       html = html.substring(0, c.start) + newInner + html.substring(c.end);
       fs.writeFileSync(p, html, 'utf-8');
       htmlWritten = true;
@@ -310,7 +135,7 @@ async function main() {
       }
       generateEmbedding(file, `${newTitle}\n${entry?.author || ''}\n${newPlain}`).catch(() => {});
       done++;
-      console.log(`[→zh] ${file} | ${textItems.length} texts | ${oldTitle.substring(0, 35)} → ${newTitle.substring(0, 35)}`);
+      console.log(`[→zh] ${file} | ${trRes.totalItems} texts | ${oldTitle.substring(0, 35)} → ${newTitle.substring(0, 35)}`);
     } catch (err) {
       failed++;
       if (htmlWritten) {
