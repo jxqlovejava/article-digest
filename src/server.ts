@@ -741,16 +741,14 @@ export function createServer(): express.Express {
     }
   });
 
-  // Fallback: serve index.html for root (force no-cache)
+  // Fallback: serve index.html for root (no-cache 允许 bfcache 往返恢复,仅常规导航 revalidate)
   app.get('/', (_req, res) => {
     const indexPath = path.join(getPublicDir(), 'index.html');
     if (fs.existsSync(indexPath)) {
       const html = fs.readFileSync(indexPath, 'utf-8');
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        'Pragma': 'no-cache',
-        'Expires': '0',
+        'Cache-Control': 'no-cache',
       });
       res.end(html);
     } else {

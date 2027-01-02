@@ -2225,6 +2225,135 @@ function renderIndexHtml(
     let currentKind = 'all';
     let totalForKind = TOTAL_COUNT;
     let _kindReqSeq = 0;
+    if ('scrollRestoration' in history) { try { history.scrollRestoration = 'manual'; } catch (e) {} }
+    var VIEW_STATE_KEY = 'indexViewStateV1';
+    function loadSavedViewState() {
+      try {
+        var raw = sessionStorage.getItem(VIEW_STATE_KEY);
+        if (!raw) return null;
+        var st = JSON.parse(raw);
+        if (!st || typeof st !== 'object') return null;
+        if (['all', 'video', 'image', 'article'].indexOf(st.kind) < 0) st.kind = 'all';
+        if (['saved', 'tweet', 'unread'].indexOf(st.sort) < 0) st.sort = 'saved';
+        st.count = Math.max(1, Math.min(1000, parseInt(st.count, 10) || 60));
+        st.y = Math.max(0, Number(st.y) || 0);
+        st.anchorTop = Number(st.anchorTop) || 0;
+        if (typeof st.anchorDomId !== 'string') st.anchorDomId = '';
+        return st;
+      } catch (e) { return null; }
+    }
+    function getCurrentSort() {
+      if (document.getElementById('btn-unread').classList.contains('active')) return 'unread';
+      if (document.getElementById('btn-tweet').classList.contains('active')) return 'tweet';
+      return 'saved';
+    }
+    function applyFilterButtons(kind, sort) {
+      ['all', 'video', 'image', 'article'].forEach(function(k) {
+        var btn = document.getElementById('kind-' + k);
+        if (btn) btn.classList.toggle('active', k === kind);
+      });
+      document.getElementById('btn-saved').classList.toggle('active', sort === 'saved');
+      document.getElementById('btn-tweet').classList.toggle('active', sort === 'tweet');
+      document.getElementById('btn-unread').classList.toggle('active', sort === 'unread');
+    }
+    function saveViewState(anchor) {
+      try {
+        sessionStorage.setItem(VIEW_STATE_KEY, JSON.stringify({
+          kind: currentKind,
+          sort: getCurrentSort(),
+          count: articlesData.length,
+          y: window.scrollY || window.pageYOffset || 0,
+          anchorDomId: anchor ? anchor.domId : '',
+          anchorTop: anchor ? anchor.top : 0
+        }));
+      } catch (e) {}
+    }
+    // 事件委托同时覆盖服务端预渲染列表和 renderList() 动态列表:点进文章前记下筛选/已加载条数/锚点位置
+    document.getElementById('article-list').addEventListener('click', function(e) {
+      var t = e.target;
+      while (t && t !== this && !(t.classList && t.classList.contains('article-link'))) t = t.parentNode;
+      if (!t || !t.classList || !t.classList.contains('article-link')) return;
+      var li = t;
+      while (li && li !== this && !(li.classList && li.classList.contains('article-item'))) li = li.parentNode;
+      if (li && li.classList && li.classList.contains('article-item')) {
+        saveViewState({ domId: li.id, top: li.getBoundingClientRect().top });
+      } else {
+        saveViewState();
+      }
+    });
+    function restoreScrollPosition(st) {
+      var cancelled = false;
+      function cancel() { cancelled = true; }
+      window.addEventListener('wheel', cancel, { passive: true });
+      window.addEventListener('touchstart', cancel, { passive: true });
+      function applyPos() {
+        if (cancelled) return;
+        var y = st.y;
+        if (st.anchorDomId) {
+          var el = document.getElementById(st.anchorDomId);
+          if (el) {
+            y = Math.max(0, el.getBoundingClientRect().top + (window.scrollY || window.pageYOffset || 0) - st.anchorTop);
+          }
+        }
+        window.scrollTo(0, y);
+      }
+      applyPos();
+      requestAnimationFrame(applyPos);
+      setTimeout(applyPos, 150);
+      // 新导航(location.href='/')下浏览器会在 load 阶段把滚动重置为 0,需在 load 后再补一次
+      if (document.readyState !== 'complete') {
+        window.addEventListener('load', function() {
+          applyPos();
+          setTimeout(applyPos, 0);
+        });
+      }
+      setTimeout(function() {
+        applyPos();
+        window.removeEventListener('wheel', cancel);
+        window.removeEventListener('touchstart', cancel);
+      }, 800);
+    }
+    function restoreSavedView(st) {
+      currentKind = st.kind;
+      applyFilterButtons(st.kind, st.sort);
+      _kindReqSeq++;
+      _loadingMore = false;
+      _noMore = true;
+      document.getElementById('article-list').innerHTML = '<li class="empty">加载中…</li>';
+      var PAGE_MAX = 200; // /api/articles 单批 limit 上限 200
+      var want = Math.max(60, st.count);
+      var kindQ = st.kind !== 'all' ? '&kind=' + st.kind : '';
+      var offsets = [];
+      for (var off = 0; off < want; off += PAGE_MAX) offsets.push(off);
+      Promise.all(offsets.map(function(o) {
+        var lim = Math.min(PAGE_MAX, want - o);
+        return fetch('/api/articles?offset=' + o + '&limit=' + lim + kindQ)
+          .then(function(r) { return r.json(); })
+          .then(function(d) { return { offset: o, reqLen: lim, items: (d && d.items) || [], total: d && d.total }; });
+      })).then(function(pages) {
+        pages.sort(function(a, b) { return a.offset - b.offset; });
+        var merged = [];
+        var seen = {};
+        var total = 0;
+        var shortBatch = false;
+        pages.forEach(function(p) {
+          if (typeof p.total === 'number') total = p.total;
+          if (p.items.length < p.reqLen) shortBatch = true;
+          p.items.forEach(function(a) {
+            if (!seen[a.fileName]) { seen[a.fileName] = 1; merged.push(a); }
+          });
+        });
+        articlesData = merged;
+        totalForKind = total || articlesData.length;
+        _noMore = shortBatch || articlesData.length >= totalForKind;
+        renderList();
+        updateKindCountAndPager();
+        restoreScrollPosition(st);
+      }).catch(function() {
+        filterByKind(st.kind);
+        applyFilterButtons(st.kind, st.sort);
+      });
+    }
     function updateKindCountAndPager() {
       var countEl = document.getElementById('count');
       if (countEl) countEl.textContent = '共 ' + totalForKind + ' 条';
@@ -2234,6 +2363,10 @@ function renderIndexHtml(
         if (!_noMore) wrap.innerHTML = '<button class="load-more-btn" onclick="loadMore()">加载更多</button>';
       }
     }
+    var _savedViewState = loadSavedViewState();
+    if (_savedViewState) {
+      restoreSavedView(_savedViewState);
+    } else {
     // 启动时拉一遍最新第一页并合入,覆盖服务端嵌入的快照——
     // 否则异步翻译把文章标题改成中文后,首页列表仍显示翻译前的英文标题
     // (用户看到"列表英文、点进去中文")。
@@ -2254,6 +2387,7 @@ function renderIndexHtml(
         renderList();
       })
       .catch(function() { /* 保持嵌入快照 */ });
+    }
     function loadMore() {
       if (_loadingMore || _noMore) return;
       // 搜索态下不加载更多(列表已被搜索替换)
@@ -2277,6 +2411,7 @@ function renderIndexHtml(
           renderList();
           _loadingMore = false;
           updateKindCountAndPager();
+          saveViewState();
         })
         .catch(function() {
           if (seq !== _kindReqSeq) return;
@@ -2310,6 +2445,7 @@ function renderIndexHtml(
           _noMore = articlesData.length < 60 || articlesData.length >= totalForKind;
           updateKindCountAndPager();
           renderList();
+          saveViewState();
         })
         .catch(function() {
           if (seq !== _kindReqSeq) return;
@@ -2339,10 +2475,7 @@ function renderIndexHtml(
 
     document.addEventListener('click', closeMenu);
     window.addEventListener('scroll', closeMenu, true);
-    // Re-render on bfcache restore so Read/Unread dots reflect current data
-    window.addEventListener('pageshow', function(e) {
-      if (e.persisted) renderList();
-    });
+    // bfcache 命中时保留原 DOM 与滚动位置,不再 renderList()(重排会丢位置/把刚读过的条目从未读列表抹掉)
 
     function toggleMenu(e, id) {
       e.preventDefault(); e.stopPropagation();
@@ -2417,6 +2550,7 @@ function renderIndexHtml(
       document.getElementById('btn-tweet').classList.toggle('active', type === 'tweet');
       document.getElementById('btn-unread').classList.toggle('active', type === 'unread');
       renderList();
+      saveViewState();
     }
 
     async function pinItem(id, pin) {
