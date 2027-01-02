@@ -22,7 +22,8 @@ docker-compose 管理双容器：nginx（反向代理 + gzip）→ app（Express
 
 ### 腾讯云 COS（视频/图床）
 
-- **桶**: `articledigest-media-1417160461`（副号 1417160461，2026-12-14 迁入；旧桶 `articlevideo-1316871392` 仅承载存量 URL），地域 `ap-shanghai`（与 CVM 同地域，上传走内网免费），单 AZ
+- **桶**: `articledigest-media-1417160461`（副号 1417160461，2026-12-14 迁入），地域 `ap-shanghai`（与 CVM 同地域，上传走内网免费），单 AZ
+- **旧桶全量迁移（2027-01-02 完成）**: 旧主号桶 `articlevideo-1316871392`（93.41 GiB / 29,655 对象）已通过跨账号服务端复制（`putObjectCopy`）全部迁入新桶，CRC64+长度 100% 校验通过（239 个同名 key 保留新桶版本，其中 17 个为更新头像），存量 HTML（4,075 篇 / 29,881 处）与 `meta.json`（4,003 处）里的旧域名已全部原子替换为新域名。替换前备份与迁移脚本在服务器 `/home/ubuntu/cos-mig/`（`backup/meta.json.before`、`backup/articles-html-before.tar.gz`）。`.bak-*` / `.orig.md` 备份文件仍含旧域名，属正常；旧桶对象需确认后才清空（清空前仍按量计费）
 - **访问凭证**: 子账号 `articledigest-bot`（QcloudCOSDataFullControl），密钥只存服务器 `.env`；主账号密钥未创建
 - **资源包**: 500GB 标准存储容量包（中国大陆通用，2026-12-14 ~ 2027-12-14），上海地域可抵扣
 - **权限**: 公有读私有写；对象标签 `type=video` / `type=image`
